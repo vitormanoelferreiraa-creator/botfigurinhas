@@ -234,4 +234,5 @@ test/                            node:test
   Só é repetido em recusa explícita por limite de taxa. Uploads e GETs têm retry com backoff.
 - O vídeo original é apagado logo após o processamento.
 #   b o t f i g u r i n h a s  
+ #   b o t f i g u r i n h a s  
  
