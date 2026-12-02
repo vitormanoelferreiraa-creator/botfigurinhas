@@ -1,0 +1,35 @@
+{
+  "jobId": "local",
+  "segment": {
+    "startSec": 2,
+    "durationSec": 5,
+    "sourceDurationSec": 63.534,
+    "origin": "user"
+  },
+  "animation": {
+    "path": "C:\\BOTFIGURA\\saida\\sticker.webp",
+    "mimeType": "image/webp",
+    "sizeBytes": 250632,
+    "width": 512,
+    "height": 512,
+    "animated": true,
+    "frameCount": 75,
+    "durationMs": 4999,
+    "fps": 15,
+    "quality": 75,
+    "sha256": "1f736b32f133dca79108874127f1e27888acf29856c567c8e793dd12b277445d"
+  },
+  "audio": {
+    "path": "C:\\BOTFIGURA\\saida\\audio.ogg",
+    "mimeType": "audio/ogg",
+    "codec": "opus",
+    "channels": 1,
+    "sampleRate": 48000,
+    "bitrateKbps": 48,
+    "sizeBytes": 30966,
+    "durationMs": 5000,
+    "peakDb": -7.8,
+    "silent": false,
+    "sha256": "40c7204c6768b3f9602e19102316452f8d964a47e844575e23e141693b744d56"
+  }
+}

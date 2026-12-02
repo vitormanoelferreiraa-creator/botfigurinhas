@@ -1,0 +1,151 @@
+import { join } from "node:path";
+import { mkdir, rm } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
+import { probe } from "./ffmpeg.ts";
+import { AnimationProcessor, AnimationTooLargeError, DEFAULT_RATE_POLICY, LONG_MOTION_RATE_POLICY } from "./AnimationProcessor.ts";
+import type { RatePolicy } from "./EncodeRatePlanner.ts";
+import type { StickerFit } from "./stickerFrame.ts";
+import type { QualityMeter } from "./QualityMeter.ts";
+import { AudioExtractor } from "./AudioExtractor.ts";
+import { AudioProcessor } from "./AudioProcessor.ts";
+import { StickerValidator, STICKER_LIMITS } from "./StickerValidator.ts";
+import { selectSegment, type SegmentRequest } from "./SegmentSelector.ts";
+import { StickerError, type AudioMetadata, type SegmentSelection, type SoundStickerPackage } from "../domain/types.ts";
+import { silentLogger, type Logger } from "../util/logger.ts";
+
+export interface ComposerDeps {
+  animation?: AnimationProcessor;
+  extractor?: AudioExtractor;
+  audio?: AudioProcessor;
+  validator?: StickerValidator;
+  logger?: Logger;
+  maxSegmentSeconds?: number;
+  /** Enquadramento (STICKER_FIT). Padrão: "encaixe". Ignorado se `animation` for passado. */
+  fit?: StickerFit;
+  /** Quando presente, mede SSIM/PSNR de cada figurinha (caro: use em auditoria). */
+  qualityMeter?: QualityMeter;
+}
+
+/** Duração mínima ao encurtar o trecho para caber no limite de tamanho. */
+const MIN_SEGMENT_SECONDS = 1.5;
+/**
+ * Duração mínima preferida com muito movimento: se na qualidade normal
+ * caberia menos que isso, a figurinha sai com esta duração em qualidade/fps
+ * menores (LONG_MOTION_RATE_POLICY) em vez de ficar mais curta.
+ */
+const MIN_PREFERRED_SECONDS = 6;
+/** Cada nova tentativa encurta pelo menos isso (evita repetir quase o mesmo trecho). */
+const MAX_SHORTEN_FACTOR = 0.9;
+
+/**
+ * Orquestra o motor de mídia: seleciona o trecho, gera animação e áudio
+ * sincronizados, valida os dois e devolve um SoundStickerPackage.
+ * Não sabe nada sobre entrega — isso é responsabilidade dos providers.
+ */
+export class SoundStickerComposer {
+  private readonly animation: AnimationProcessor;
+  private readonly extractor: AudioExtractor;
+  private readonly audio: AudioProcessor;
+  private readonly validator: StickerValidator;
+  private readonly log: Logger;
+  private readonly maxSegmentSeconds: number;
+  private readonly qualityMeter: QualityMeter | undefined;
+
+  constructor(deps: ComposerDeps = {}) {
+    this.log = deps.logger ?? silentLogger;
+    this.animation = deps.animation ?? new AnimationProcessor({ logger: this.log, ...(deps.fit ? { fit: deps.fit } : {}) });
+    this.extractor = deps.extractor ?? new AudioExtractor();
+    this.audio = deps.audio ?? new AudioProcessor();
+    this.validator = deps.validator ?? new StickerValidator();
+    this.maxSegmentSeconds = deps.maxSegmentSeconds ?? STICKER_LIMITS.animatedMaxDurationMs / 1000;
+    this.qualityMeter = deps.qualityMeter;
+  }
+
+  async compose(jobId: string, inputPath: string, workDir: string, request: SegmentRequest = {}): Promise<SoundStickerPackage> {
+    await mkdir(workDir, { recursive: true });
+    const info = await probe(inputPath);
+    if (!info.video) {
+      throw new StickerError("NO_VIDEO_STREAM", "Arquivo sem trilha de vídeo", "Esse arquivo não tem vídeo. Envie um vídeo ou GIF. 🎬");
+    }
+    let segment = selectSegment(info.durationSec, this.maxSegmentSeconds, request);
+    this.log.info("segmento selecionado", { jobId, segment, hasAudio: !!info.audio });
+
+    const webpPath = join(workDir, "sticker.webp");
+    const wavPath = join(workDir, "audio.src.wav");
+    const oggPath = join(workDir, "audio.ogg");
+
+    const source = { width: info.video.width, height: info.video.height, fps: info.video.fps };
+    const requestedDurationSec = segment.durationSec;
+    let policy: RatePolicy = DEFAULT_RATE_POLICY;
+    for (;;) {
+      try {
+        const [animation, audio] = await Promise.all([
+          this.animation.process(inputPath, segment, webpPath, source, policy),
+          info.audio ? this.processAudio(segment, inputPath, wavPath, oggPath) : Promise.resolve(null),
+        ]);
+        await this.validate(animation.path, audio, segment);
+        if (this.qualityMeter) animation.metrics = await this.measure(jobId, inputPath, segment, animation.path, animation.fps, source.fps, workDir);
+        return { jobId, segment, animation, audio };
+      } catch (e) {
+        if (!(e instanceof AnimationTooLargeError)) throw e;
+        let shorter = this.fittingDuration(segment.durationSec, e.bytesPerSecondAtFloor, policy);
+        // Muito movimento: em vez de ficar abaixo de 6 s, mantém 6 s com qualidade/fps menores.
+        const preferred = Math.min(MIN_PREFERRED_SECONDS, requestedDurationSec);
+        if (policy === DEFAULT_RATE_POLICY && shorter < preferred) {
+          policy = LONG_MOTION_RATE_POLICY;
+          shorter = preferred;
+        }
+        if (shorter >= MIN_SEGMENT_SECONDS) {
+          // O pacote sai marcado (limitedBy) para logs e relatório de teste.
+          this.log.warn("trecho não cabe em 500 KB; ajustando duração", {
+            jobId, from: segment.durationSec, to: shorter, requestedDurationSec, longMotion: policy === LONG_MOTION_RATE_POLICY,
+            bytesPerSecondAtFloor: Math.round(e.bytesPerSecondAtFloor),
+          });
+          segment = { ...segment, durationSec: shorter, ...(shorter < requestedDurationSec ? { limitedBy: { reason: "size" as const, requestedDurationSec } } : {}) };
+          continue;
+        }
+        throw e;
+      } finally {
+        await rm(wavPath, { force: true });
+      }
+    }
+  }
+
+  /** Maior duração que cabe no limite, pelo custo medido por segundo no piso de qualidade. */
+  private fittingDuration(current: number, bytesPerSecond: number, policy: RatePolicy): number {
+    const fit = (STICKER_LIMITS.animatedMaxBytes * policy.targetFill) / Math.max(1, bytesPerSecond);
+    return Math.floor(Math.min(current * MAX_SHORTEN_FACTOR, fit) * 10) / 10;
+  }
+
+  /** Métrica é auditoria: falhar ao medir não pode derrubar a figurinha. */
+  private async measure(jobId: string, input: string, seg: SegmentSelection, webp: string, fps: number, sourceFps: number, workDir: string) {
+    try {
+      const m = await this.qualityMeter!.measure(input, seg, webp, { fps, sourceFps, workDir, fit: this.animation.fit });
+      this.log.info("qualidade medida", { jobId, ...m });
+      return m;
+    } catch (e) {
+      this.log.warn("falha ao medir qualidade", { jobId, error: (e as Error).message });
+      return undefined;
+    }
+  }
+
+  private async processAudio(seg: SegmentSelection, input: string, wav: string, ogg: string): Promise<AudioMetadata> {
+    const extracted = await this.extractor.extract(input, seg, wav);
+    return this.audio.process(extracted, seg.durationSec, ogg);
+  }
+
+  private async validate(webpPath: string, audio: AudioMetadata | null, seg: SegmentSelection): Promise<void> {
+    const maxMs = Math.round(seg.durationSec * 1000);
+    const anim = this.validator.validateAnimation(await readFile(webpPath), { maxDurationMs: maxMs });
+    const problems = [...anim.errors];
+    if (audio) {
+      const au = this.validator.validateAudio(await readFile(audio.path), { maxDurationMs: maxMs });
+      problems.push(...au.errors);
+      if (anim.info && au.info) problems.push(...this.validator.validateSync(anim.info.durationMs, au.info.durationMs).errors);
+      for (const w of au.warnings) this.log.warn(w);
+    }
+    if (problems.length) {
+      throw new StickerError("VALIDATION_FAILED", problems.join("; "));
+    }
+  }
+}

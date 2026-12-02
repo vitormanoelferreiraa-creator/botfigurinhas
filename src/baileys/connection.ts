@@ -1,0 +1,196 @@
+import qrcode from "qrcode-terminal";
+import makeWASocket, {
+  Browsers,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
+  useMultiFileAuthState,
+  type AnyMessageContent,
+  type GroupMetadata,
+  type MiscMessageGenerationOptions,
+  type WAMediaUploadFunction,
+  type WAMessage,
+  type WAMessageKey,
+  type WASocket,
+  type proto,
+} from "baileys";
+import { errorFields, type Logger } from "../util/logger.ts";
+import { createBaileysLogger } from "./logger.ts";
+import type { BaileysSocketLike } from "./BaileysChat.ts";
+
+/**
+ * Referência estável ao socket atual. A cada reconexão o Baileys cria um socket
+ * novo; o BaileysChat continua apontando para esta referência.
+ */
+export class SocketRef implements BaileysSocketLike {
+  private current: WASocket | undefined;
+
+  set(sock: WASocket): void {
+    this.current = sock;
+  }
+  clear(): void {
+    this.current = undefined;
+  }
+  private get sock(): WASocket {
+    if (!this.current) throw new Error("WhatsApp desconectado");
+    return this.current;
+  }
+  sendMessage(jid: string, content: AnyMessageContent, options?: MiscMessageGenerationOptions): Promise<WAMessage | undefined> {
+    return this.sock.sendMessage(jid, content, options);
+  }
+  readMessages(keys: WAMessageKey[]): Promise<void> {
+    return this.sock.readMessages(keys);
+  }
+  updateMediaMessage(message: WAMessage): Promise<WAMessage> {
+    return this.sock.updateMediaMessage(message);
+  }
+  // Repasses usados só pela figurinha sonora (BaileysChat.sendSoundSticker).
+  waUploadToServer: WAMediaUploadFunction = (path, opts) => this.sock.waUploadToServer(path, opts);
+  relayMessage(jid: string, message: proto.IMessage, opts: { messageId?: string }): Promise<string> {
+    return this.sock.relayMessage(jid, message, opts);
+  }
+  get user(): { id: string; lid?: string } | null {
+    return this.current?.user ?? null;
+  }
+}
+
+/** Cache de metadados de grupo (recomendado pelo Baileys para enviar em grupos sem excesso de consultas). */
+export class GroupMetadataCache {
+  private readonly items = new Map<string, { meta: GroupMetadata; at: number }>();
+  private readonly ttlMs: number;
+  constructor(ttlMs = 5 * 60_000) {
+    this.ttlMs = ttlMs;
+  }
+  get(jid: string): GroupMetadata | undefined {
+    const it = this.items.get(jid);
+    if (!it) return undefined;
+    if (Date.now() - it.at > this.ttlMs) {
+      this.items.delete(jid);
+      return undefined;
+    }
+    return it.meta;
+  }
+  set(meta: GroupMetadata): void {
+    this.items.set(meta.id, { meta, at: Date.now() });
+  }
+  invalidate(jid: string): void {
+    this.items.delete(jid);
+  }
+}
+
+export type DisconnectAction = "stopped" | "logged-out" | "replaced" | "reconnect";
+
+/** Decide o que fazer quando a conexão cai. */
+export function classifyDisconnect(statusCode: number | undefined, stopping: boolean): DisconnectAction {
+  if (stopping) return "stopped";
+  if (statusCode === DisconnectReason.loggedOut) return "logged-out";
+  // Outra conexão abriu com a mesma sessão (ex.: baileys:groups rodando junto).
+  if (statusCode === DisconnectReason.connectionReplaced) return "replaced";
+  return "reconnect";
+}
+
+/** QR vai direto para o terminal — nunca para o logger (ele dá acesso à conta). */
+function printQr(qr: string): void {
+  process.stdout.write("\nEscaneie com o WhatsApp do NÚMERO DO BOT: Configurações → Aparelhos conectados → Conectar aparelho\n\n");
+  qrcode.generate(qr, { small: true });
+}
+
+export interface StartOptions {
+  authDir: string;
+  logger: Logger;
+  groupCache?: GroupMetadataCache;
+  /** Chamado a cada socket novo (inclusive após reconexão) para registrar listeners. */
+  onSocket(sock: WASocket): void;
+  onOpen?(sock: WASocket): void | Promise<void>;
+  /** Encerramento sem volta (sessão desconectada ou substituída). */
+  onFatal?(action: Extract<DisconnectAction, "logged-out" | "replaced">): void;
+}
+
+export interface BaileysConnection {
+  stop(): Promise<void>;
+}
+
+export async function startBaileys(opts: StartOptions): Promise<BaileysConnection> {
+  const log = opts.logger.child({ component: "baileys" });
+  const baileysLogger = createBaileysLogger(log);
+  const groupCache = opts.groupCache ?? new GroupMetadataCache();
+  // Credenciais ficam só em disco (authDir); nada delas é logado.
+  const { state, saveCreds } = await useMultiFileAuthState(opts.authDir);
+  let version: [number, number, number] | undefined;
+  // Versão atual do WhatsApp Web primeiro: o WhatsApp recusa versões antigas
+  // com 405, e a lista do GitHub do Baileys costuma ficar desatualizada.
+  for (const fetchVersion of [fetchLatestWaWebVersion, fetchLatestBaileysVersion]) {
+    try {
+      const r = await fetchVersion({});
+      if (r.isLatest) {
+        version = r.version as [number, number, number];
+        break;
+      }
+    } catch {
+      // tenta a próxima fonte
+    }
+  }
+  log.info("versão do WhatsApp Web", { version: version?.join(".") ?? "embutida no pacote" });
+
+  let sock: WASocket | undefined;
+  let stopping = false;
+  let attempt = 0;
+  let timer: NodeJS.Timeout | undefined;
+
+  const connect = () => {
+    sock = makeWASocket({
+      auth: state,
+      ...(version ? { version } : {}),
+      logger: baileysLogger,
+      browser: Browsers.windows("Sticker AI"),
+      markOnlineOnConnect: false,
+      // Histórico completo desligado. A sincronização inicial NÃO é bloqueada:
+      // o Baileys precisa dela para os mapeamentos LID↔telefone. O histórico
+      // recebido é ignorado pelo filtro de entrada (só "notify" é processado).
+      syncFullHistory: false,
+      cachedGroupMetadata: async (jid) => groupCache.get(jid),
+      getMessage: async () => undefined,
+    });
+    const current = sock;
+    current.ev.on("creds.update", saveCreds);
+    current.ev.on("groups.update", (updates) => updates.forEach((u) => u.id && groupCache.invalidate(u.id)));
+    current.ev.on("group-participants.update", (u) => groupCache.invalidate(u.id));
+    current.ev.on("connection.update", (u) => {
+      if (u.qr) printQr(u.qr);
+      if (u.connection === "open") {
+        attempt = 0;
+        log.info("conectado ao WhatsApp");
+        Promise.resolve(opts.onOpen?.(current)).catch((e) => log.error("falha no onOpen", errorFields(e)));
+      }
+      if (u.connection === "close") {
+        const code = (u.lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
+        const action = classifyDisconnect(code, stopping);
+        if (action === "stopped") return;
+        if (action === "logged-out") {
+          log.error("sessão desconectada pelo celular. Apague a pasta da sessão e leia o QR de novo.", { statusCode: code });
+          opts.onFatal?.(action);
+          return;
+        }
+        if (action === "replaced") {
+          log.error("outra conexão abriu com a mesma sessão; encerrando para não disputar a conta.", { statusCode: code });
+          opts.onFatal?.(action);
+          return;
+        }
+        const delay = code === DisconnectReason.restartRequired ? 0 : Math.min(30_000, 1000 * 2 ** attempt++);
+        log.warn("conexão caiu; reconectando", { statusCode: code, inMs: delay });
+        timer = setTimeout(connect, delay);
+      }
+    });
+    opts.onSocket(current);
+  };
+
+  connect();
+  return {
+    async stop() {
+      stopping = true;
+      if (timer) clearTimeout(timer);
+      // end() fecha a conexão SEM deslogar: a sessão continua válida.
+      await sock?.end(undefined);
+    },
+  };
+}
