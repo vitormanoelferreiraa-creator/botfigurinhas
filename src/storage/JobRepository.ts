@@ -9,6 +9,11 @@ export interface JobRepository {
   save(job: ProcessingJob): Promise<void>;
   /** Encontra o job que enviou a mensagem `wamid` (para webhooks de status). */
   findByOutboundMessageId(messageId: string): Promise<ProcessingJob | undefined>;
+  /**
+   * Job criado para a mensagem recebida `messageId` (source.inboundMessageId),
+   * em qualquer estado. Usado para não reprocessar um pedido após reinício.
+   */
+  findByInboundMessageId(messageId: string): Promise<ProcessingJob | undefined>;
   workDir(id: string): string;
 }
 
@@ -32,6 +37,8 @@ function newJob(source: ProcessingJob["source"]): ProcessingJob {
 export class FileJobRepository implements JobRepository {
   private readonly root: string;
   private readonly outboundIndex = new Map<string, string>();
+  /** inboundMessageId → id do job. Carregado do disco na 1ª consulta (sobrevive a reinícios). */
+  private inboundIndex?: Promise<Map<string, string>>;
 
   constructor(dataDir: string) {
     this.root = join(dataDir, "jobs");
@@ -63,11 +70,36 @@ export class FileJobRepository implements JobRepository {
     await writeFile(tmp, JSON.stringify(job, null, 2));
     await rename(tmp, join(dir, "job.json"));
     for (const m of job.delivery?.messages ?? []) this.outboundIndex.set(m.messageId, job.id);
+    if (job.source.inboundMessageId) (await this.loadInboundIndex()).set(job.source.inboundMessageId, job.id);
   }
 
   async findByOutboundMessageId(messageId: string): Promise<ProcessingJob | undefined> {
     const id = this.outboundIndex.get(messageId);
     return id ? this.get(id) : undefined;
+  }
+
+  async findByInboundMessageId(messageId: string): Promise<ProcessingJob | undefined> {
+    const id = (await this.loadInboundIndex()).get(messageId);
+    return id ? this.get(id) : undefined;
+  }
+
+  /** Lê uma única vez os job.json existentes para montar o índice de mensagens recebidas. */
+  private loadInboundIndex(): Promise<Map<string, string>> {
+    this.inboundIndex ??= (async () => {
+      const index = new Map<string, string>();
+      let entries: string[] = [];
+      try {
+        entries = await readdir(this.root);
+      } catch {
+        return index;
+      }
+      for (const id of entries) {
+        const job = await this.get(id).catch(() => undefined);
+        if (job?.source.inboundMessageId) index.set(job.source.inboundMessageId, job.id);
+      }
+      return index;
+    })();
+    return this.inboundIndex;
   }
 
   /** Remove jobs mais antigos que `maxAgeHours`. Retorna quantos foram apagados. */
@@ -91,7 +123,12 @@ export class FileJobRepository implements JobRepository {
         /* ignora entradas que sumiram no meio do caminho */
       }
     }
-    for (const [mid, jid] of this.outboundIndex) if (!entries.includes(jid)) this.outboundIndex.delete(mid);
+    const remaining = new Set(await readdir(this.root).catch(() => [] as string[]));
+    for (const [mid, jid] of this.outboundIndex) if (!remaining.has(jid)) this.outboundIndex.delete(mid);
+    if (this.inboundIndex) {
+      const inbound = await this.inboundIndex;
+      for (const [mid, jid] of inbound) if (!remaining.has(jid)) inbound.delete(mid);
+    }
     return removed;
   }
 }
@@ -126,6 +163,11 @@ export class InMemoryJobRepository implements JobRepository {
 
   async findByOutboundMessageId(messageId: string): Promise<ProcessingJob | undefined> {
     for (const j of this.jobs.values()) if (j.delivery?.messages.some((m) => m.messageId === messageId)) return structuredClone(j);
+    return undefined;
+  }
+
+  async findByInboundMessageId(messageId: string): Promise<ProcessingJob | undefined> {
+    for (const j of this.jobs.values()) if (j.source.inboundMessageId === messageId) return structuredClone(j);
     return undefined;
   }
 }

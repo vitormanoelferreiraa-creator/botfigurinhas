@@ -13,9 +13,24 @@ export interface InboundFilter {
   selfChat?: { isSelfChat(jid: string): boolean; selfJid(): string | undefined };
   /** true para ids de mensagens que o PRÓPRIO BOT enviou (proteção contra eco/loop). */
   isOwnEcho?: (messageId: string) => boolean;
+  /**
+   * Idade máxima (s) de uma mensagem `append` para ser processada
+   * (BAILEYS_APPEND_MAX_AGE_S). Ausente = DEFAULT_APPEND_MAX_AGE_SEC.
+   */
+  appendMaxAgeSec?: number;
+  /** Relógio em ms (injetável nos testes). Padrão: Date.now. */
+  now?: () => number;
 }
 
-export type RejectReason = "not-notify" | "chat-not-allowed" | "from-me" | "own-echo" | "no-id" | "no-content" | "system-message";
+/** Padrão de BAILEYS_APPEND_MAX_AGE_S (10 min). */
+export const DEFAULT_APPEND_MAX_AGE_SEC = 600;
+/** Tolerância para relógio adiantado do remetente/servidor. */
+const MAX_CLOCK_SKEW_SEC = 60;
+
+export type RejectReason =
+  | "unknown-upsert"
+  | "stale-append"
+  | "chat-not-allowed" | "from-me" | "own-echo" | "no-id" | "no-content" | "system-message";
 
 export type InboundResult = { ok: true; event: MessageEvent } | { ok: false; reason: RejectReason };
 
@@ -31,12 +46,24 @@ export function toNumber(v: unknown): number | undefined {
 
 const reject = (reason: RejectReason): InboundResult => ({ ok: false, reason });
 
+/** Idade da mensagem em segundos (negativa = timestamp no futuro); undefined sem timestamp válido. */
+export function messageAgeSec(msg: WAMessage, nowMs: number = Date.now()): number | undefined {
+  const ts = toNumber(msg.messageTimestamp);
+  if (ts === undefined || !Number.isFinite(ts) || ts <= 0) return undefined;
+  return nowMs / 1000 - ts;
+}
+
 /**
  * Converte uma mensagem do Baileys (`messages.upsert`) em evento neutro.
  *
  * ORDEM DAS VERIFICAÇÕES (importa):
- *  1. só `notify` (mensagens novas; ignora histórico ao reconectar e os
- *     ecos `append` do que o próprio bot envia);
+ *  1. tipo do upsert: `notify` (tempo real) ou `append` RECENTE. No Baileys 7
+ *     uma mensagem recebida vira `append` quando o servidor a entrega pela
+ *     fila offline (`node.attrs.offline`, messages-recv.js) — inclusive
+ *     mensagens novas, enviadas pelo celular do próprio número. `append` sem
+ *     timestamp, antigo ou no futuro é descartado (`stale-append`); qualquer
+ *     outro tipo vira `unknown-upsert`. Ecos `append` do que o próprio bot
+ *     envia continuam barrados pelos passos 3 e 4;
  *  2. conversa autorizada — grupo da lista ou, no modo de teste, o chat do
  *     número consigo mesmo — antes de ler qualquer conteúdo da mensagem;
  *  3. mensagens do próprio número: nos grupos só com allowFromMe; no chat
@@ -45,7 +72,13 @@ const reject = (reason: RejectReason): InboundResult => ({ ok: false, reason });
  *  5. só então o conteúdo é inspecionado.
  */
 export function toInboundEvent(msg: WAMessage, upsertType: string, filter: InboundFilter): InboundResult {
-  if (upsertType !== "notify") return reject("not-notify");
+  if (upsertType === "append") {
+    const age = messageAgeSec(msg, (filter.now ?? Date.now)());
+    const maxAge = filter.appendMaxAgeSec ?? DEFAULT_APPEND_MAX_AGE_SEC;
+    if (age === undefined || age > maxAge || age < -MAX_CLOCK_SKEW_SEC) return reject("stale-append");
+  } else if (upsertType !== "notify") {
+    return reject("unknown-upsert");
+  }
 
   const key = (msg.key ?? {}) as WAMessageKey;
   const chatId = key.remoteJid ?? "";

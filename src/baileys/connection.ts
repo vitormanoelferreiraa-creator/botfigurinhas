@@ -15,6 +15,7 @@ import makeWASocket, {
   type proto,
 } from "baileys";
 import { errorFields, type Logger } from "../util/logger.ts";
+import type { OfflineSyncDiagnostics } from "./offlineDiagnostics.ts";
 import { createBaileysLogger } from "./logger.ts";
 import type { BaileysSocketLike } from "./BaileysChat.ts";
 
@@ -95,7 +96,18 @@ function printQr(qr: string): void {
   qrcode.generate(qr, { small: true });
 }
 
+/**
+ * Estado da fila offline da conexão atual: `false` enquanto o servidor ainda
+ * entrega mensagens/notificações pendentes (elas chegam como `append`),
+ * `true` depois do aviso `receivedPendingNotifications`. Só diagnóstico.
+ */
+export class OfflineSyncState {
+  pendingNotificationsReceived = false;
+}
+
 export interface StartOptions {
+  /** Instrumentação temporária da sincronização offline (BAILEYS_OFFLINE_DIAG). Só observa. */
+  diagnostics?: OfflineSyncDiagnostics;
   authDir: string;
   logger: Logger;
   groupCache?: GroupMetadataCache;
@@ -104,6 +116,8 @@ export interface StartOptions {
   onOpen?(sock: WASocket): void | Promise<void>;
   /** Encerramento sem volta (sessão desconectada ou substituída). */
   onFatal?(action: Extract<DisconnectAction, "logged-out" | "replaced">): void;
+  /** Atualizado a cada conexão com o estado da fila offline (diagnóstico). */
+  syncState?: OfflineSyncState;
 }
 
 export interface BaileysConnection {
@@ -112,7 +126,8 @@ export interface BaileysConnection {
 
 export async function startBaileys(opts: StartOptions): Promise<BaileysConnection> {
   const log = opts.logger.child({ component: "baileys" });
-  const baileysLogger = createBaileysLogger(log);
+  const diag = opts.diagnostics;
+  const baileysLogger = createBaileysLogger(log, diag ? { onWarn: (text) => diag.onBaileysWarn(text) } : {});
   const groupCache = opts.groupCache ?? new GroupMetadataCache();
   // Credenciais ficam só em disco (authDir); nada delas é logado.
   const { state, saveCreds } = await useMultiFileAuthState(opts.authDir);
@@ -146,17 +161,24 @@ export async function startBaileys(opts: StartOptions): Promise<BaileysConnectio
       markOnlineOnConnect: false,
       // Histórico completo desligado. A sincronização inicial NÃO é bloqueada:
       // o Baileys precisa dela para os mapeamentos LID↔telefone. O histórico
-      // recebido é ignorado pelo filtro de entrada (só "notify" é processado).
+      // recebido é ignorado pelo filtro de entrada ("notify" e só "append"
+      // recente — ver inbound.ts).
       syncFullHistory: false,
       cachedGroupMetadata: async (jid) => groupCache.get(jid),
       getMessage: async () => undefined,
     });
     const current = sock;
+    diag?.attach(current.ws);
+    if (opts.syncState) opts.syncState.pendingNotificationsReceived = false;
     current.ev.on("creds.update", saveCreds);
     current.ev.on("groups.update", (updates) => updates.forEach((u) => u.id && groupCache.invalidate(u.id)));
     current.ev.on("group-participants.update", (u) => groupCache.invalidate(u.id));
     current.ev.on("connection.update", (u) => {
       if (u.qr) printQr(u.qr);
+      if (u.receivedPendingNotifications !== undefined && opts.syncState) {
+        opts.syncState.pendingNotificationsReceived = u.receivedPendingNotifications;
+      }
+      if (u.receivedPendingNotifications === true) log.info("fila offline entregue (receivedPendingNotifications)");
       if (u.connection === "open") {
         attempt = 0;
         log.info("conectado ao WhatsApp");
@@ -189,6 +211,7 @@ export async function startBaileys(opts: StartOptions): Promise<BaileysConnectio
     async stop() {
       stopping = true;
       if (timer) clearTimeout(timer);
+      diag?.stop();
       // end() fecha a conexão SEM deslogar: a sessão continua válida.
       await sock?.end(undefined);
     },

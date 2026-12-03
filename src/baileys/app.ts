@@ -5,10 +5,10 @@ import { StickerBot } from "../bot/StickerBot.ts";
 import { StickerDeliveryService } from "../delivery/StickerDeliveryService.ts";
 import { NativeSoundStickerProvider } from "../delivery/NativeSoundStickerProvider.ts";
 import { errorFields, type Logger } from "../util/logger.ts";
-import { BaileysChat, type BaileysSocketLike } from "./BaileysChat.ts";
+import { BaileysChat, type BaileysSocketLike, type MediaDownloader } from "./BaileysChat.ts";
 import { BaileysStickerAndAudioProvider } from "./BaileysStickerAndAudioProvider.ts";
 import { BaileysSoundStickerProvider } from "./BaileysSoundStickerProvider.ts";
-import { toInboundEvent, type InboundFilter } from "./inbound.ts";
+import { messageAgeSec, toInboundEvent, type InboundFilter } from "./inbound.ts";
 import { ChatAllowlist } from "./selfChat.ts";
 
 export interface UpsertDeps {
@@ -16,6 +16,8 @@ export interface UpsertDeps {
   chat: Pick<BaileysChat, "remember">;
   bot: Pick<StickerBot, "handle">;
   logger: Logger;
+  /** Estado da fila offline da conexão (só para os logs de diagnóstico). */
+  syncState?: { readonly pendingNotificationsReceived: boolean };
 }
 
 /**
@@ -28,13 +30,20 @@ export function createUpsertHandler(deps: UpsertDeps) {
     const jobs: Promise<unknown>[] = [];
     for (const msg of upsert.messages) {
       const r = toInboundEvent(msg, upsert.type, deps.filter);
+      // Diagnóstico sem conteúdo: tipo do upsert, idade (s) e estado da fila offline.
+      const age = messageAgeSec(msg, (deps.filter.now ?? Date.now)());
+      const timing = {
+        upsertType: upsert.type,
+        ageSec: age === undefined ? undefined : Math.round(age),
+        pendingNotificationsReceived: deps.syncState?.pendingNotificationsReceived,
+      };
       if (!r.ok) {
         // Diagnóstico: só para conversas autorizadas (nunca loga outras conversas nem conteúdo).
         const jid = msg.key?.remoteJid;
         if (r.reason !== "chat-not-allowed" && jid && (deps.filter.allowedGroups.has(jid) || deps.filter.selfChat?.isSelfChat(jid))) {
           deps.logger.info("mensagem do grupo ignorada", {
             reason: r.reason,
-            upsertType: upsert.type,
+            ...timing,
             fromMe: !!msg.key.fromMe,
             hasMessage: !!msg.message,
             types: msg.message ? Object.keys(msg.message) : [],
@@ -44,7 +53,7 @@ export function createUpsertHandler(deps: UpsertDeps) {
         continue;
       }
       const selfTest = !!deps.filter.selfChat?.isSelfChat(r.event.chatId ?? "");
-      deps.logger.info(selfTest ? "mensagem de teste (chat próprio) recebida" : "mensagem do grupo recebida", { kind: r.event.kind });
+      deps.logger.info(selfTest ? "mensagem de teste (chat próprio) recebida" : "mensagem do grupo recebida", { kind: r.event.kind, fromMe: !!msg.key.fromMe, ...timing });
       deps.chat.remember(msg);
       jobs.push(
         deps.bot.handle(r.event).catch((e) => deps.logger.error("falha ao tratar mensagem", { kind: r.event.kind, ...errorFields(e) })),
@@ -55,11 +64,17 @@ export function createUpsertHandler(deps: UpsertDeps) {
 }
 
 /** Composition root do canal Baileys. Reaproveita jobs e motor de mídia do núcleo. */
-export function buildBaileysApp(cfg: AppConfig, bcfg: BaileysConfig, logger: Logger, socket: BaileysSocketLike) {
+export function buildBaileysApp(
+  cfg: AppConfig,
+  bcfg: BaileysConfig,
+  logger: Logger,
+  socket: BaileysSocketLike,
+  opts: { syncState?: UpsertDeps["syncState"]; download?: MediaDownloader } = {},
+) {
   const { jobs, composer } = buildCore(cfg, logger);
   // Mesma lista nas três barreiras: entrada, bot e envio.
   const allowlist = new ChatAllowlist(bcfg.groupJids, { selfTest: !!bcfg.selfTest, user: () => socket.user });
-  const chat = new BaileysChat(socket, { allowedChats: allowlist, logger });
+  const chat = new BaileysChat(socket, { allowedChats: allowlist, logger, ...(opts.download ? { download: opts.download } : {}) });
   // Figurinha sonora em mensagem única (padrão; formato do app #134). Nesse
   // modo o provider de figurinha + nota de voz não é registrado, para nunca
   // cair no envio separado de áudio. BAILEYS_SOUND_STICKER=0 volta ao antigo.
@@ -87,7 +102,8 @@ export function buildBaileysApp(cfg: AppConfig, bcfg: BaileysConfig, logger: Log
     allowFromMe: bcfg.allowFromMe,
     ...(bcfg.selfTest ? { selfChat: allowlist } : {}),
     isOwnEcho: (id) => chat.sentByBot(id),
+    ...(bcfg.appendMaxAgeSec !== undefined ? { appendMaxAgeSec: bcfg.appendMaxAgeSec } : {}),
   };
-  const onUpsert = createUpsertHandler({ filter, chat, bot, logger });
+  const onUpsert = createUpsertHandler({ filter, chat, bot, logger, ...(opts.syncState ? { syncState: opts.syncState } : {}) });
   return { jobs, composer, chat, delivery, bot, onUpsert, allowlist };
 }

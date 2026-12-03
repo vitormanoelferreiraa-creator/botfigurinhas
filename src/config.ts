@@ -97,6 +97,13 @@ export interface BaileysConfig {
   authDir: string;
   /** BAILEYS_SOUND_STICKER: figurinha sonora em mensagem única (padrão: ligado; "0" volta para figurinha + nota de voz). */
   soundSticker?: boolean;
+  /**
+   * BAILEYS_APPEND_MAX_AGE_S: idade máxima (s) de uma mensagem entregue como
+   * `append` (fila offline do servidor) para ainda ser processada. Padrão 600.
+   */
+  appendMaxAgeSec?: number;
+  /** BAILEYS_OFFLINE_DIAG (TEMPORÁRIO): instrumentação da sincronização offline. Padrão: ligado; "0" desliga. */
+  offlineDiagnostics?: boolean;
 }
 
 /** JID de grupo: dígitos (ou formato antigo "dono-timestamp") seguidos de @g.us. */
@@ -120,7 +127,15 @@ export function loadBaileysConfig(dataDir: string, opts: { requireGroups?: boole
     selfTest: bool("BAILEYS_SELF_TEST", false),
     authDir: resolve(process.env.BAILEYS_AUTH_DIR ?? resolve(dataDir, "baileys-auth")),
     soundSticker: bool("BAILEYS_SOUND_STICKER", true),
+    appendMaxAgeSec: appendMaxAge(),
+    offlineDiagnostics: bool("BAILEYS_OFFLINE_DIAG", true),
   };
+}
+
+function appendMaxAge(): number {
+  const v = num("BAILEYS_APPEND_MAX_AGE_S", 600);
+  if (v < 0) throw new Error("BAILEYS_APPEND_MAX_AGE_S não pode ser negativo");
+  return v;
 }
 
 export function assertWhatsAppConfig(c: WhatsAppConfig, needs: Array<keyof WhatsAppConfig> = ["accessToken", "phoneNumberId", "appSecret", "verifyToken"]): void {

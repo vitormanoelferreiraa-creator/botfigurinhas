@@ -16,14 +16,21 @@ export interface BaileysLoggerLike {
  *
  * Os logs internos do Baileys podem conter chaves de sessão, credenciais,
  * pre-keys e conteúdo de mensagens. Por isso:
- *  - trace/debug/info são descartados;
+ *  - trace/debug são descartados; info também, EXCETO as linhas fixas da
+ *    fila offline (OFFLINE_INFO_LINES), repassadas só como texto — sem o
+ *    segundo argumento, que pode trazer o nó bruto do protocolo;
  *  - warn/error repassam SOMENTE a mensagem de texto e, se houver, a
  *    mensagem do erro — nenhum objeto, chave ou campo arbitrário.
  */
-export function createBaileysLogger(target?: Logger): BaileysLoggerLike {
+/** Linhas de info do Baileys sobre a fila offline (socket.js) — texto fixo, sem dados. */
+const OFFLINE_INFO_LINES = [/^handled \d+ offline messages\/notifications$/, /^offline preview received$/];
+
+export function createBaileysLogger(target?: Logger, hooks: { onWarn?(text: string): void } = {}): BaileysLoggerLike {
   const forward = (level: "warn" | "error") => (obj: unknown, msg?: string) => {
-    if (!target) return;
     const text = typeof obj === "string" ? obj : (msg ?? "evento do baileys");
+    // Gancho de diagnóstico (temporário): recebe só o texto, como o log.
+    if (level === "warn") hooks.onWarn?.(text);
+    if (!target) return;
     const err = obj instanceof Error ? obj : (obj as { err?: unknown } | null)?.err;
     const fields = err instanceof Error ? { error: err.message } : undefined;
     target[level](`[baileys] ${text}`, fields);
@@ -33,7 +40,9 @@ export function createBaileysLogger(target?: Logger): BaileysLoggerLike {
     child: () => self,
     trace: () => {},
     debug: () => {},
-    info: () => {},
+    info: (obj: unknown) => {
+      if (target && typeof obj === "string" && OFFLINE_INFO_LINES.some((re) => re.test(obj))) target.info(`[baileys] ${obj}`);
+    },
     warn: forward("warn"),
     error: forward("error"),
   };

@@ -66,8 +66,8 @@ test("inbound: rejeita outros grupos, conversas diretas, status e jid vazio", ()
   assert.deepEqual(toInboundEvent(dm, "notify", { allowedGroups: new Set([SENDER_PN]), allowFromMe: false }), { ok: false, reason: "chat-not-allowed" });
 });
 
-test("inbound: ignora histórico (append) e mensagens do próprio bot", () => {
-  assert.deepEqual(toInboundEvent(videoMsg(".sfig"), "append", filter), { ok: false, reason: "not-notify" });
+test("inbound: ignora append sem timestamp (histórico) e mensagens do próprio bot", () => {
+  assert.deepEqual(toInboundEvent(videoMsg(".sfig"), "append", filter), { ok: false, reason: "stale-append" });
   const mine = videoMsg(".sfig");
   mine.key.fromMe = true;
   assert.deepEqual(toInboundEvent(mine, "notify", filter), { ok: false, reason: "from-me" });

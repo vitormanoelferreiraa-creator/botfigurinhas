@@ -98,14 +98,17 @@ export class StickerBot {
     return true;
   }
 
-  /** Filtro aplicado ANTES de qualquer efeito colateral (leitura, download, envio). */
-  private accepts(event: MessageEvent): boolean {
+  /**
+   * Filtro aplicado ANTES de qualquer efeito colateral (leitura, download, envio).
+   * Devolve o motivo do descarte, ou undefined quando o evento é aceito.
+   */
+  private rejectReason(event: MessageEvent): "chat-not-allowed" | "no-command" | undefined {
     const { allowedChats, commandPrefix } = this.d;
-    if (allowedChats && !allowedChats.has(replyChat(event))) return false;
-    if (!commandPrefix) return true;
-    if (event.kind === "video") return parseCommand(event.caption, commandPrefix).matched;
-    if (event.kind === "text") return parseCommand(event.body, commandPrefix).matched;
-    return false;
+    if (allowedChats && !allowedChats.has(replyChat(event))) return "chat-not-allowed";
+    if (!commandPrefix) return undefined;
+    if (event.kind === "video") return parseCommand(event.caption, commandPrefix).matched ? undefined : "no-command";
+    if (event.kind === "text") return parseCommand(event.body, commandPrefix).matched ? undefined : "no-command";
+    return "no-command";
   }
 
   /** Texto usado para escolher o trecho: no modo comando, só o que vem depois dele. */
@@ -116,8 +119,24 @@ export class StickerBot {
 
   async handle(event: InboundEvent): Promise<ProcessingJob | void> {
     if (event.kind === "status") return this.onStatus(event);
-    if (!this.accepts(event)) return;
-    if (!this.firstTime(event.messageId)) return;
+    const reason = this.rejectReason(event);
+    if (reason) {
+      // Conversa não autorizada: nada é logado (privacidade). Sem o comando: só o tipo.
+      if (reason === "no-command") this.log.info("mensagem ignorada: sem o comando no início da legenda/texto", { kind: event.kind, command: this.d.commandPrefix });
+      return;
+    }
+    if (!this.firstTime(event.messageId)) {
+      this.log.info("mensagem ignorada: repetida", { kind: event.kind, reason: "duplicate" });
+      return;
+    }
+    if (event.kind === "video") {
+      // Pedido que já virou job (ex.: antes de um reinício, ou notify + append).
+      const previous = await this.d.jobs.findByInboundMessageId(event.messageId).catch(() => undefined);
+      if (previous) {
+        this.log.info("mensagem ignorada: pedido já processado", { kind: event.kind, reason: "duplicate-job", jobId: previous.id, status: previous.status });
+        return;
+      }
+    }
     void this.d.api.markRead(event.messageId).catch(() => {});
 
     const chat = replyChat(event);

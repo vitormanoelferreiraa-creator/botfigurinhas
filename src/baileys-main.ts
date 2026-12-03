@@ -8,7 +8,8 @@
  */
 import { loadBaileysConfig, loadConfig, loadDotEnv } from "./config.ts";
 import { buildBaileysApp } from "./baileys/app.ts";
-import { GroupMetadataCache, SocketRef, startBaileys } from "./baileys/connection.ts";
+import { GroupMetadataCache, OfflineSyncState, SocketRef, startBaileys } from "./baileys/connection.ts";
+import { OfflineSyncDiagnostics } from "./baileys/offlineDiagnostics.ts";
 import { createLogger, errorFields } from "./util/logger.ts";
 
 async function main(): Promise<void> {
@@ -19,7 +20,8 @@ async function main(): Promise<void> {
 
   const ref = new SocketRef();
   const groupCache = new GroupMetadataCache();
-  const app = buildBaileysApp(cfg, bcfg, log, ref);
+  const syncState = new OfflineSyncState();
+  const app = buildBaileysApp(cfg, bcfg, log, ref, { syncState });
 
   log.info("Sticker AI (Baileys) iniciando", {
     groups: [...bcfg.groupJids],
@@ -29,6 +31,8 @@ async function main(): Promise<void> {
     selfTest: !!bcfg.selfTest,
     stickerFit: cfg.stickerFit,
     allowFromMeInGroups: bcfg.allowFromMe,
+    appendMaxAgeSec: bcfg.appendMaxAgeSec,
+    offlineDiagnostics: !!bcfg.offlineDiagnostics,
   });
   if (bcfg.selfTest) {
     log.warn("MODO DE TESTE ativo: vídeos com o comando no chat 'Mensagem para você' deste número também são processados");
@@ -45,6 +49,8 @@ async function main(): Promise<void> {
     authDir: bcfg.authDir,
     logger: log,
     groupCache,
+    syncState,
+    ...(bcfg.offlineDiagnostics ? { diagnostics: new OfflineSyncDiagnostics(log) } : {}),
     onSocket(sock) {
       ref.set(sock);
       sock.ev.on("messages.upsert", (u) => void app.onUpsert(u));

@@ -105,8 +105,10 @@ test("inbound: eco de mensagem enviada pelo bot é descartado (chat próprio e g
   assert.deepEqual(toInboundEvent(echo, "notify", f), { ok: false, reason: "own-echo" });
   const groupEcho = { ...echo, key: { remoteJid: GROUP, id: "BOT1", fromMe: true } } as WAMessage;
   assert.deepEqual(toInboundEvent(groupEcho, "notify", f), { ok: false, reason: "own-echo" });
-  // Ecos em "append" (como o Baileys emite o que o próprio bot envia) também não passam.
-  assert.deepEqual(toInboundEvent(selfVideo(".sfig"), "append", f), { ok: false, reason: "not-notify" });
+  // Ecos em "append" RECENTE (como o Baileys emite o que o próprio bot envia) também não passam.
+  const fresh = { messageTimestamp: Math.floor(Date.now() / 1000) };
+  assert.deepEqual(toInboundEvent({ ...echo, ...fresh } as WAMessage, "append", f), { ok: false, reason: "own-echo" });
+  assert.deepEqual(toInboundEvent({ ...groupEcho, ...fresh } as WAMessage, "append", f), { ok: false, reason: "own-echo" });
 });
 
 // ---------------- envio ----------------

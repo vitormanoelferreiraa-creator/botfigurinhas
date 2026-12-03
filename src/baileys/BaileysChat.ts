@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import {
   downloadMediaMessage,
+  generateMessageIDV2,
   generateWAMessageFromContent,
   normalizeMessageContent,
   prepareWAMessageMedia,
@@ -132,7 +133,11 @@ export class BaileysChat implements ChatPort {
 
   private async send(chatId: string, content: AnyMessageContent, replyTo?: string): Promise<string> {
     this.assertAllowed(chatId);
-    const options = this.sendOptions(chatId, replyTo);
+    // Id gerado e registrado ANTES do envio: o Baileys emite o eco (`append`,
+    // fromMe) do que o bot envia, e ele pode chegar antes de sendMessage retornar.
+    const messageId = generateMessageIDV2(this.sock.user?.id);
+    this.recordSent(messageId);
+    const options: MiscMessageGenerationOptions = { ...this.sendOptions(chatId, replyTo), messageId };
     const sent = await this.sock.sendMessage(chatId, content, options);
     const id = sent?.key?.id;
     if (!sent || !id) throw new Error("Baileys não devolveu o id da mensagem enviada");
@@ -230,7 +235,9 @@ export class BaileysChat implements ChatPort {
     this.assertAllowed(chatId);
     const target = this.cache.get(messageId);
     if (!target) return;
-    const sent = await this.sock.sendMessage(chatId, { react: { text: emoji, key: target.key } });
+    const reactionId = generateMessageIDV2(this.sock.user?.id);
+    this.recordSent(reactionId);
+    const sent = await this.sock.sendMessage(chatId, { react: { text: emoji, key: target.key } }, { messageId: reactionId });
     this.recordSent(sent?.key?.id);
   }
 
