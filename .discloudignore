@@ -1,0 +1,10 @@
+# Sem tsconfig.json a Discloud trata o app como JavaScript (MAIN=main.js)
+# e não exige BUILD/dist. O Node roda os .ts direto (type stripping).
+tsconfig.json
+test/
+docs/
+saida/
+data/
+dist/
+*.log
+Sticker AI-logs-*.txt
