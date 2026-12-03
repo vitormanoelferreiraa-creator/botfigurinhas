@@ -104,6 +104,12 @@ export interface BaileysConfig {
   appendMaxAgeSec?: number;
   /** BAILEYS_OFFLINE_DIAG (TEMPORÁRIO): instrumentação da sincronização offline. Padrão: ligado; "0" desliga. */
   offlineDiagnostics?: boolean;
+  /**
+   * BAILEYS_PAIRING_PHONE: número do bot (só dígitos, com DDI: 5511999998888).
+   * Com ele, a conexão usa código de pareamento em vez de QR — útil quando o
+   * console (ex.: Discloud) deforma o QR. Ausente = QR.
+   */
+  pairingPhone?: string;
 }
 
 /** JID de grupo: dígitos (ou formato antigo "dono-timestamp") seguidos de @g.us. */
@@ -129,7 +135,18 @@ export function loadBaileysConfig(dataDir: string, opts: { requireGroups?: boole
     soundSticker: bool("BAILEYS_SOUND_STICKER", true),
     appendMaxAgeSec: appendMaxAge(),
     offlineDiagnostics: bool("BAILEYS_OFFLINE_DIAG", true),
+    ...pairingPhone(),
   };
+}
+
+function pairingPhone(): { pairingPhone?: string } {
+  const raw = (process.env.BAILEYS_PAIRING_PHONE ?? "").trim();
+  if (!raw) return {};
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length < 10 || digits.length > 15) {
+    throw new Error("BAILEYS_PAIRING_PHONE deve ser o número do bot com DDI, só dígitos (ex.: 5511999998888)");
+  }
+  return { pairingPhone: digits };
 }
 
 function appendMaxAge(): number {

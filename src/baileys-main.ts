@@ -68,6 +68,7 @@ async function main(): Promise<void> {
     logger: log,
     groupCache,
     syncState,
+    ...(bcfg.pairingPhone ? { pairingPhone: bcfg.pairingPhone } : {}),
     ...(bcfg.offlineDiagnostics ? { diagnostics: new OfflineSyncDiagnostics(log) } : {}),
     onSocket(sock) {
       ref.set(sock);

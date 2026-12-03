@@ -96,6 +96,16 @@ function printQr(qr: string): void {
   qrcode.generate(qr, { small: true });
 }
 
+/** Código de pareamento vai direto para o terminal — nunca para o logger (ele dá acesso à conta). */
+function printPairingCode(code: string): void {
+  const pretty = code.length === 8 ? `${code.slice(0, 4)}-${code.slice(4)}` : code;
+  process.stdout.write(
+    `\nCÓDIGO DE PAREAMENTO: ${pretty}\n` +
+      "No WhatsApp do NÚMERO DO BOT: Configurações → Aparelhos conectados → Conectar aparelho →\n" +
+      '"Conectar com número de telefone" e digite o código acima. Ele expira em poucos minutos.\n\n',
+  );
+}
+
 /**
  * Estado da fila offline da conexão atual: `false` enquanto o servidor ainda
  * entrega mensagens/notificações pendentes (elas chegam como `append`),
@@ -118,6 +128,8 @@ export interface StartOptions {
   onFatal?(action: Extract<DisconnectAction, "logged-out" | "replaced">): void;
   /** Atualizado a cada conexão com o estado da fila offline (diagnóstico). */
   syncState?: OfflineSyncState;
+  /** Número do bot (só dígitos, com DDI): conecta por código de pareamento em vez de QR. */
+  pairingPhone?: string;
 }
 
 export interface BaileysConnection {
@@ -173,8 +185,23 @@ export async function startBaileys(opts: StartOptions): Promise<BaileysConnectio
     current.ev.on("creds.update", saveCreds);
     current.ev.on("groups.update", (updates) => updates.forEach((u) => u.id && groupCache.invalidate(u.id)));
     current.ev.on("group-participants.update", (u) => groupCache.invalidate(u.id));
+    let pairingRequested = false;
     current.ev.on("connection.update", (u) => {
-      if (u.qr) printQr(u.qr);
+      if (u.qr) {
+        // Sem sessão salva: com número configurado, pede código de pareamento
+        // (uma vez por socket; o evento qr se repete a cada rotação do QR).
+        if (opts.pairingPhone && !state.creds.registered) {
+          if (!pairingRequested) {
+            pairingRequested = true;
+            current
+              .requestPairingCode(opts.pairingPhone)
+              .then(printPairingCode)
+              .catch((e) => log.error("falha ao pedir código de pareamento", errorFields(e)));
+          }
+        } else {
+          printQr(u.qr);
+        }
+      }
       if (u.receivedPendingNotifications !== undefined && opts.syncState) {
         opts.syncState.pendingNotificationsReceived = u.receivedPendingNotifications;
       }
