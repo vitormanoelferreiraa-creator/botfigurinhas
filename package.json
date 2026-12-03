@@ -13,7 +13,7 @@
     "smoke:send": "node scripts/smoke-send.ts",
     "test": "node --test \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "start:baileys": "node src/baileys-main.ts",
+    "start:baileys": "node main.js",
     "baileys:groups": "node scripts/baileys-groups.ts",
     "baileys:inspect": "node scripts/baileys-inspect.ts"
   },
