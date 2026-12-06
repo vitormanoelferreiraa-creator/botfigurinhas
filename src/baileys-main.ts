@@ -6,10 +6,13 @@
  * Responde SOMENTE nos grupos de BAILEYS_GROUP_JIDS, a vídeos cuja legenda
  * começa com o comando (padrão ".sfig").
  */
+import { join } from "node:path";
 import { loadBaileysConfig, loadConfig, loadDotEnv } from "./config.ts";
 import { buildBaileysApp } from "./baileys/app.ts";
 import { GroupMetadataCache, OfflineSyncState, SocketRef, startBaileys } from "./baileys/connection.ts";
 import { OfflineSyncDiagnostics } from "./baileys/offlineDiagnostics.ts";
+import { ConnectionHealth, startHealthMonitor } from "./baileys/health.ts";
+import { auditAuthDir, auditJobsDir, diskFreeMb, touchPersistenceMarker } from "./util/startupAudit.ts";
 import { createLogger, errorFields } from "./util/logger.ts";
 import { FFMPEG_PATH, FFPROBE_PATH } from "./media/ffmpeg.ts";
 import { errorDetails, installFatalHandlers, logBinaryChecks, startMemoryMonitor, startupInfo, writeFatalLine } from "./util/processDiagnostics.ts";
@@ -35,6 +38,15 @@ async function main(): Promise<void> {
     { name: "ffmpeg", path: FFMPEG_PATH },
     { name: "ffprobe", path: FFPROBE_PATH },
   ]).catch((e) => log.warn("falha ao verificar dependências", errorDetails(e)));
+
+  // Auditoria de inicialização (só leitura, exceto o marcador de persistência).
+  // Nunca bloqueia a subida: falhas viram aviso.
+  await runStartupAudit(log, cfg.dataDir, bcfg.authDir).catch((e) => log.warn("falha na auditoria de inicialização", errorDetails(e)));
+
+  // Saúde da conexão a cada HEALTH_LOG_INTERVAL_S (padrão 300 s; 0 desliga). Só observa.
+  const health = new ConnectionHealth();
+  const healthEvery = Number(process.env.HEALTH_LOG_INTERVAL_S ?? 300);
+  startHealthMonitor(log.child({ component: "health" }), health, Number.isFinite(healthEvery) ? healthEvery * 1000 : 300_000);
 
   const ref = new SocketRef();
   const groupCache = new GroupMetadataCache();
@@ -70,9 +82,15 @@ async function main(): Promise<void> {
     syncState,
     ...(bcfg.pairingPhone ? { pairingPhone: bcfg.pairingPhone } : {}),
     ...(bcfg.offlineDiagnostics ? { diagnostics: new OfflineSyncDiagnostics(log) } : {}),
+    onBaileysError: (text) => health.onBaileysError(text),
     onSocket(sock) {
       ref.set(sock);
-      sock.ev.on("messages.upsert", (u) => void app.onUpsert(u));
+      health.attach(sock.ws as unknown as Parameters<ConnectionHealth["attach"]>[0]);
+      sock.ev.on("connection.update", (u) => health.onConnectionUpdate(u));
+      sock.ev.on("messages.upsert", (u) => {
+        health.onUpsert(u);
+        void app.onUpsert(u);
+      });
     },
     async onOpen(sock) {
       // Confere se o número do bot participa de cada grupo autorizado.
@@ -101,6 +119,20 @@ async function main(): Promise<void> {
   };
   process.on("SIGINT", stop("SIGINT"));
   process.on("SIGTERM", stop("SIGTERM"));
+}
+
+async function runStartupAudit(log: ReturnType<typeof createLogger>, dataDir: string, authDir: string): Promise<void> {
+  const marker = await touchPersistenceMarker(dataDir);
+  const disk = await diskFreeMb(dataDir);
+  log.info("persistência da pasta de dados", { ...marker, ...(disk ?? {}) });
+  const auth = await auditAuthDir(authDir);
+  const authFields = { ...auth };
+  if (!auth.exists || !auth.creds.present) log.info("sessão do WhatsApp: nenhuma sessão salva (vai parear)", authFields);
+  else if (auth.invalid > 0 || !auth.creds.valid) log.warn("sessão do WhatsApp: arquivos ilegíveis (possível corrupção)", authFields);
+  else log.info("sessão do WhatsApp: arquivos íntegros", authFields);
+  const jobs = await auditJobsDir(join(dataDir, "jobs"));
+  if (jobs.interrupted.total > 0 || jobs.invalid > 0) log.warn("jobs: há jobs interrompidos ou ilegíveis", { ...jobs });
+  else log.info("jobs: estado em disco", { ...jobs });
 }
 
 main().catch((e) => {

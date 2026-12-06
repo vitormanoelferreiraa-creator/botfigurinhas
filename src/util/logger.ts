@@ -8,7 +8,9 @@ function minLevel(): number {
 function emit(level: Level, msg: string, fields?: Record<string, unknown>): void {
   if (order[level] < minLevel()) return;
   const line = JSON.stringify({ t: new Date().toISOString(), level, msg, ...fields });
-  (level === "error" || level === "warn" ? process.stderr : process.stdout).write(line + "\n");
+  // Tudo no stdout: painéis de hospedagem (ex.: Discloud) podem não exibir o stderr,
+  // e um fluxo só mantém a ordem das linhas.
+  process.stdout.write(line + "\n");
 }
 
 export interface Logger {

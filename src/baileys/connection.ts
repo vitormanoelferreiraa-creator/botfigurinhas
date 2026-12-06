@@ -130,6 +130,8 @@ export interface StartOptions {
   syncState?: OfflineSyncState;
   /** Número do bot (só dígitos, com DDI): conecta por código de pareamento em vez de QR. */
   pairingPhone?: string;
+  /** Recebe o texto (já sanitizado) de cada linha de erro do Baileys. Só diagnóstico. */
+  onBaileysError?(text: string): void;
 }
 
 export interface BaileysConnection {
@@ -139,7 +141,10 @@ export interface BaileysConnection {
 export async function startBaileys(opts: StartOptions): Promise<BaileysConnection> {
   const log = opts.logger.child({ component: "baileys" });
   const diag = opts.diagnostics;
-  const baileysLogger = createBaileysLogger(log, diag ? { onWarn: (text) => diag.onBaileysWarn(text) } : {});
+  const baileysLogger = createBaileysLogger(log, {
+    ...(diag ? { onWarn: (text: string) => diag.onBaileysWarn(text) } : {}),
+    ...(opts.onBaileysError ? { onError: opts.onBaileysError } : {}),
+  });
   const groupCache = opts.groupCache ?? new GroupMetadataCache();
   // Credenciais ficam só em disco (authDir); nada delas é logado.
   const { state, saveCreds } = await useMultiFileAuthState(opts.authDir);

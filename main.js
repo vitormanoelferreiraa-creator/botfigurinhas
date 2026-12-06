@@ -10,7 +10,7 @@
  */
 const [major, minor] = process.versions.node.split(".").map(Number);
 const fatal = (msg, fields) => {
-  process.stderr.write(JSON.stringify({ t: new Date().toISOString(), level: "error", msg, svc: "sticker-ai-baileys", node: process.version, ...fields }) + "\n");
+  process.stdout.write(JSON.stringify({ t: new Date().toISOString(), level: "error", msg, svc: "sticker-ai-baileys", node: process.version, ...fields }) + "\n");
   process.exit(1);
 };
 
