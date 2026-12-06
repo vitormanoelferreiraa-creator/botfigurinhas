@@ -1,3 +1,4 @@
+
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -7,6 +8,12 @@ import type {
   AudioSource,
   SearchAttempt,
 } from "../types.ts";
+
+import { existsSync } from "node:fs";
+const localYtDlp = path.resolve(process.cwd(), process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp");
+const ytDlpBin = existsSync(localYtDlp) ? localYtDlp : "yt-dlp";
+
+
 
 export interface YouTubeSourceOptions {
   /** Caminho ou nome do executável yt-dlp (padrão: "yt-dlp"). */
