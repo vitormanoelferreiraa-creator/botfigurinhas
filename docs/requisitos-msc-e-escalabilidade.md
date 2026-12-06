@@ -1,5 +1,13 @@
 # Requisitos do comando `.msc` e decisão de escalabilidade
 
+> **Atualização 05/12/2026: a seção 1 está superada.** O `.msc` está em `src/music/` (só local, sem commit). Requisitos atuais:
+> - sucesso **somente** quando o áudio é baixado, validado e enviado;
+> - fontes: biblioteca local → **Openverse** (única fonte externa de catálogo, sem chave; acervos Jamendo e Wikimedia Commons, licença conferida por faixa) → links diretos de sites liberados, com anti-SSRF. A integração direta com a API do Jamendo foi **removida** em 05/12/2026;
+> - **sem YouTube** (nem download, nem link) e sem yt-dlp;
+> - sem fonte autorizada, o bot responde "não foi possível obter a música".
+>
+> Para ligar: `MUSIC_ENABLED=1` (sem chave). As demais variáveis estão em `src/music/config.ts` e no README.
+
 Registro da conversa de 29/11/2026. **Nada disso foi implementado ainda.** Cada mudança será apresentada e só será aplicada com autorização.
 
 ---

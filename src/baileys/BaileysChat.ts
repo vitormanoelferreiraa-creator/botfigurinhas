@@ -167,6 +167,18 @@ export class BaileysChat implements ChatPort {
     return this.send(chatId, content, opts.replyTo);
   }
 
+  /** Áudio comum (não é nota de voz): usado pelo comando de música. */
+  async sendAudio(chatId: string, path: string, opts: { mimetype: string; replyTo?: string; seconds?: number }): Promise<string> {
+    this.assertAllowed(chatId);
+    const content: AnyMessageContent = {
+      audio: await readFile(path),
+      mimetype: opts.mimetype,
+      ptt: false,
+      ...(opts.seconds ? { seconds: opts.seconds } : {}),
+    };
+    return this.send(chatId, content, opts.replyTo);
+  }
+
   /**
    * Figurinha sonora em UMA mensagem, no formato do próprio app (ver
    * stickerAudioPatch.ts): envelope #134 → figurinha → AudioMessage OGG/Opus

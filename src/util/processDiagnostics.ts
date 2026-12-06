@@ -72,15 +72,69 @@ export interface ProcessLike {
 }
 
 /**
- * Registra exceções não tratadas e o código de saída. Mantém o comportamento
- * padrão do Node (encerrar com código 1) — sem reinício nem recuperação.
+ * Rejeição que veio de dentro do Baileys (ou do libsignal que ele usa), ou um
+ * erro Boom (o tipo de erro do Baileys, ex.: "Connection Closed" ao enviar com
+ * a conexão caindo). Erros desse tipo são do protocolo ou da rede, e o
+ * Baileys se recupera sozinho reconectando. Derrubar o processo por causa
+ * deles só piora (sessão gravada pela metade, jobs interrompidos).
  */
-export function installFatalHandlers(base: Record<string, unknown>, proc: ProcessLike = process as unknown as ProcessLike): void {
+export function isBaileysRejection(reason: unknown): boolean {
+  if (!reason || typeof reason !== "object") return false;
+  if ((reason as { isBoom?: unknown }).isBoom === true) return true;
+  const stack = (reason as { stack?: unknown }).stack;
+  return typeof stack === "string" && /node_modules[\\/](?:baileys|@whiskeysockets[\\/]baileys|libsignal)[\\/]/.test(stack);
+}
+
+export interface FatalHandlerOptions {
+  /** Quantas rejeições do Baileys tolerar dentro da janela antes de encerrar (padrão 20). */
+  maxToleratedRejections?: number;
+  /** Janela da contagem acima, em ms (padrão 10 min). */
+  toleranceWindowMs?: number;
+  now?: () => number;
+}
+
+/** Linha de aviso SÍNCRONA no stdout (o painel da Discloud pode não mostrar o stderr). */
+function writeWarnLine(msg: string, fields: Record<string, unknown>, base: Record<string, unknown>): void {
+  try {
+    writeSync(1, JSON.stringify({ t: new Date().toISOString(), level: "warn", msg, ...base, ...fields }) + "\n");
+  } catch {
+    /* sem stdout: nada a fazer */
+  }
+}
+
+/**
+ * Registra exceções não tratadas e o código de saída. Exceções e rejeições
+ * do nosso código continuam encerrando com código 1, como o Node faria.
+ * Rejeições do Baileys viram aviso e o processo segue, até um limite por
+ * janela de tempo. Acima do limite, o processo encerra como antes, para não
+ * ficar rodando quebrado.
+ */
+export function installFatalHandlers(
+  base: Record<string, unknown>,
+  proc: ProcessLike = process as unknown as ProcessLike,
+  opts: FatalHandlerOptions = {},
+): void {
+  const max = opts.maxToleratedRejections ?? 20;
+  const windowMs = opts.toleranceWindowMs ?? 10 * 60_000;
+  const now = opts.now ?? Date.now;
+  let tolerated: number[] = [];
   proc.on("uncaughtException", (err, origin) => {
     writeFatalLine("processo encerrando: exceção não tratada", { origin, ...errorDetails(err) }, base);
     proc.exit(1);
   });
   proc.on("unhandledRejection", (reason) => {
+    if (isBaileysRejection(reason)) {
+      const t = now();
+      tolerated = tolerated.filter((x) => t - x < windowMs);
+      tolerated.push(t);
+      if (tolerated.length <= max) {
+        writeWarnLine("promise rejeitada no Baileys; processo continua", { ...errorDetails(reason), recentCount: tolerated.length, limit: max }, base);
+        return;
+      }
+      writeFatalLine("processo encerrando: rejeições do Baileys acima do limite", { ...errorDetails(reason), recentCount: tolerated.length, limit: max, windowMs }, base);
+      proc.exit(1);
+      return;
+    }
     writeFatalLine("processo encerrando: promise rejeitada sem tratamento", errorDetails(reason), base);
     proc.exit(1);
   });

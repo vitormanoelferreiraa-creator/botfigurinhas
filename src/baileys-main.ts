@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { loadBaileysConfig, loadConfig, loadDotEnv } from "./config.ts";
 import { buildBaileysApp } from "./baileys/app.ts";
 import { GroupMetadataCache, OfflineSyncState, SocketRef, startBaileys } from "./baileys/connection.ts";
+import { SentMessageStore } from "./baileys/messageStore.ts";
+import { loadMusicConfig } from "./music/index.ts";
 import { OfflineSyncDiagnostics } from "./baileys/offlineDiagnostics.ts";
 import { ConnectionHealth, startHealthMonitor } from "./baileys/health.ts";
 import { auditAuthDir, auditJobsDir, diskFreeMb, touchPersistenceMarker } from "./util/startupAudit.ts";
@@ -18,8 +20,9 @@ import { FFMPEG_PATH, FFPROBE_PATH } from "./media/ffmpeg.ts";
 import { errorDetails, installFatalHandlers, logBinaryChecks, startMemoryMonitor, startupInfo, writeFatalLine } from "./util/processDiagnostics.ts";
 
 const SVC = { svc: "sticker-ai-baileys" };
-// Antes de tudo: exceções/rejeições não tratadas e o código de saída vão para o log
-// (o processo continua encerrando com código 1, como o Node faria).
+// Antes de tudo: exceções/rejeições não tratadas e o código de saída vão para o log.
+// Exceções e rejeições do nosso código encerram com código 1, como o Node faria.
+// Rejeições do Baileys viram aviso, até um limite por janela de tempo.
 installFatalHandlers(SVC);
 
 async function main(): Promise<void> {
@@ -48,10 +51,12 @@ async function main(): Promise<void> {
   const healthEvery = Number(process.env.HEALTH_LOG_INTERVAL_S ?? 300);
   startHealthMonitor(log.child({ component: "health" }), health, Number.isFinite(healthEvery) ? healthEvery * 1000 : 300_000);
 
-  const ref = new SocketRef();
+  // Mesma instância no SocketRef (grava o que é enviado) e no getMessage (atende reenvios).
+  const messageStore = new SentMessageStore();
+  const ref = new SocketRef(messageStore);
   const groupCache = new GroupMetadataCache();
   const syncState = new OfflineSyncState();
-  const app = buildBaileysApp(cfg, bcfg, log, ref, { syncState });
+  const app = buildBaileysApp(cfg, bcfg, log, ref, { syncState, music: loadMusicConfig(cfg.dataDir) });
 
   log.info("Sticker AI (Baileys) iniciando", {
     groups: [...bcfg.groupJids],
@@ -80,6 +85,7 @@ async function main(): Promise<void> {
     logger: log,
     groupCache,
     syncState,
+    messageStore,
     ...(bcfg.pairingPhone ? { pairingPhone: bcfg.pairingPhone } : {}),
     ...(bcfg.offlineDiagnostics ? { diagnostics: new OfflineSyncDiagnostics(log) } : {}),
     onBaileysError: (text) => health.onBaileysError(text),

@@ -6,6 +6,7 @@ import {
   checkBinary,
   errorDetails,
   installFatalHandlers,
+  isBaileysRejection,
   logBinaryChecks,
   startMemoryMonitor,
   startupInfo,
@@ -60,11 +61,46 @@ test("installFatalHandlers: registra e mantém o encerramento com código 1 (sem
   assert.deepEqual(proc.exits, [1, 1]);
 });
 
+function baileysError(msg: string, sep = "/"): Error {
+  const e = new Error(msg);
+  e.stack = `Error: ${msg}\n    at x (${["", "app", "node_modules", "baileys", "lib", "Socket", "socket.js"].join(sep)}:1:1)`;
+  return e;
+}
+
+test("isBaileysRejection: stack do Baileys/libsignal (/ e \\) ou Boom; nosso código não", () => {
+  assert.equal(isBaileysRejection(baileysError("Connection Closed")), true);
+  assert.equal(isBaileysRejection(baileysError("Connection Closed", "\\")), true);
+  const sig = new Error("Bad MAC");
+  sig.stack = "Error: Bad MAC\n    at y (/app/node_modules/libsignal/src/session_cipher.js:1:1)";
+  assert.equal(isBaileysRejection(sig), true);
+  assert.equal(isBaileysRejection(Object.assign(new Error("Timed Out"), { isBoom: true })), true);
+  assert.equal(isBaileysRejection(new Error("nosso bug")), false);
+  assert.equal(isBaileysRejection("texto"), false);
+  assert.equal(isBaileysRejection(undefined), false);
+});
+
+test("installFatalHandlers: rejeição do Baileys não encerra até o limite da janela", () => {
+  const proc = Object.assign(new EventEmitter(), { exits: [] as number[], exit(c?: number) { this.exits.push(c ?? 0); }, uptime: () => 1 });
+  let t = 0;
+  installFatalHandlers({ svc: "t" }, proc as unknown as ProcessLike, { maxToleratedRejections: 2, toleranceWindowMs: 1000, now: () => t });
+  proc.emit("unhandledRejection", baileysError("a"));
+  proc.emit("unhandledRejection", baileysError("b"));
+  assert.deepEqual(proc.exits, [], "dentro do limite: continua");
+  t = 2000; // janela anterior expirou
+  proc.emit("unhandledRejection", baileysError("c"));
+  proc.emit("unhandledRejection", baileysError("d"));
+  assert.deepEqual(proc.exits, []);
+  proc.emit("unhandledRejection", baileysError("e"));
+  assert.deepEqual(proc.exits, [1], "acima do limite: encerra");
+});
+
 test("memória: uma linha por intervalo com pico de RSS; 0 desliga", async () => {
   const { lines, logger } = recorder();
   let rss = 100;
   const stop = startMemoryMonitor(logger, 10, () => ({ rssMb: (rss += 50) }));
-  await new Promise((r) => setTimeout(r, 35));
+  // Espera até 2 disparos (máx. 2 s): com a máquina ocupada (ffmpeg dos outros
+  // testes), um tempo fixo de 35 ms às vezes só via 1 disparo.
+  for (let waited = 0; lines.length < 2 && waited < 2000; waited += 10) await new Promise((r) => setTimeout(r, 10));
   stop();
   assert.ok(lines.length >= 2);
   assert.equal(lines.at(-1)!.f?.peakRssMb, lines.at(-1)!.f?.rssMb);

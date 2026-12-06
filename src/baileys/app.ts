@@ -10,11 +10,14 @@ import { BaileysStickerAndAudioProvider } from "./BaileysStickerAndAudioProvider
 import { BaileysSoundStickerProvider } from "./BaileysSoundStickerProvider.ts";
 import { messageAgeSec, toInboundEvent, type InboundFilter } from "./inbound.ts";
 import { ChatAllowlist } from "./selfChat.ts";
+import { MessageRouter } from "../bot/MessageRouter.ts";
+import { buildMusicModule, type MusicConfig } from "../music/index.ts";
+import { probe } from "../media/ffmpeg.ts";
 
 export interface UpsertDeps {
   filter: InboundFilter;
   chat: Pick<BaileysChat, "remember">;
-  bot: Pick<StickerBot, "handle">;
+  bot: { handle(event: Parameters<StickerBot["handle"]>[0]): Promise<unknown> };
   logger: Logger;
   /** Estado da fila offline da conexão (só para os logs de diagnóstico). */
   syncState?: { readonly pendingNotificationsReceived: boolean };
@@ -69,7 +72,7 @@ export function buildBaileysApp(
   bcfg: BaileysConfig,
   logger: Logger,
   socket: BaileysSocketLike,
-  opts: { syncState?: UpsertDeps["syncState"]; download?: MediaDownloader } = {},
+  opts: { syncState?: UpsertDeps["syncState"]; download?: MediaDownloader; music?: MusicConfig } = {},
 ) {
   const { jobs, composer } = buildCore(cfg, logger);
   // Mesma lista nas três barreiras: entrada, bot e envio.
@@ -97,6 +100,17 @@ export function buildBaileysApp(
     // Relatório técnico só no chat de teste (isSelfChat é falso com o modo desligado).
     testChats: { has: (jid) => allowlist.isSelfChat(jid) },
   });
+  // Comando de música (.msc): módulo separado; o router entrega a ele só o que ele aceita.
+  const music = opts.music
+    ? buildMusicModule({
+        config: opts.music,
+        chat,
+        allowedChats: allowlist,
+        logger,
+        probeDuration: async (p) => (await probe(p)).durationSec || undefined,
+      })
+    : undefined;
+  const router = new MessageRouter(music ? [music] : [], bot);
   const filter: InboundFilter = {
     allowedGroups: bcfg.groupJids,
     allowFromMe: bcfg.allowFromMe,
@@ -104,6 +118,6 @@ export function buildBaileysApp(
     isOwnEcho: (id) => chat.sentByBot(id),
     ...(bcfg.appendMaxAgeSec !== undefined ? { appendMaxAgeSec: bcfg.appendMaxAgeSec } : {}),
   };
-  const onUpsert = createUpsertHandler({ filter, chat, bot, logger, ...(opts.syncState ? { syncState: opts.syncState } : {}) });
-  return { jobs, composer, chat, delivery, bot, onUpsert, allowlist };
+  const onUpsert = createUpsertHandler({ filter, chat, bot: router, logger, ...(opts.syncState ? { syncState: opts.syncState } : {}) });
+  return { jobs, composer, chat, delivery, bot, music, onUpsert, allowlist };
 }

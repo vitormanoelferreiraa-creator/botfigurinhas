@@ -18,6 +18,7 @@ import { errorFields, type Logger } from "../util/logger.ts";
 import type { OfflineSyncDiagnostics } from "./offlineDiagnostics.ts";
 import { createBaileysLogger } from "./logger.ts";
 import type { BaileysSocketLike } from "./BaileysChat.ts";
+import { SentMessageStore, TtlCache } from "./messageStore.ts";
 
 /**
  * Referência estável ao socket atual. A cada reconexão o Baileys cria um socket
@@ -25,6 +26,12 @@ import type { BaileysSocketLike } from "./BaileysChat.ts";
  */
 export class SocketRef implements BaileysSocketLike {
   private current: WASocket | undefined;
+
+  /** `sent`: guarda o que o bot envia, para atender pedidos de reenvio após reconexão. */
+  private readonly sent: SentMessageStore | undefined;
+  constructor(sent?: SentMessageStore) {
+    this.sent = sent;
+  }
 
   set(sock: WASocket): void {
     this.current = sock;
@@ -36,8 +43,10 @@ export class SocketRef implements BaileysSocketLike {
     if (!this.current) throw new Error("WhatsApp desconectado");
     return this.current;
   }
-  sendMessage(jid: string, content: AnyMessageContent, options?: MiscMessageGenerationOptions): Promise<WAMessage | undefined> {
-    return this.sock.sendMessage(jid, content, options);
+  async sendMessage(jid: string, content: AnyMessageContent, options?: MiscMessageGenerationOptions): Promise<WAMessage | undefined> {
+    const msg = await this.sock.sendMessage(jid, content, options);
+    this.sent?.record(msg?.key.id, msg?.message);
+    return msg;
   }
   readMessages(keys: WAMessageKey[]): Promise<void> {
     return this.sock.readMessages(keys);
@@ -47,8 +56,10 @@ export class SocketRef implements BaileysSocketLike {
   }
   // Repasses usados só pela figurinha sonora (BaileysChat.sendSoundSticker).
   waUploadToServer: WAMediaUploadFunction = (path, opts) => this.sock.waUploadToServer(path, opts);
-  relayMessage(jid: string, message: proto.IMessage, opts: { messageId?: string }): Promise<string> {
-    return this.sock.relayMessage(jid, message, opts);
+  async relayMessage(jid: string, message: proto.IMessage, opts: { messageId?: string }): Promise<string> {
+    const id = await this.sock.relayMessage(jid, message, opts);
+    this.sent?.record(id || opts.messageId, message);
+    return id;
   }
   get user(): { id: string; lid?: string } | null {
     return this.current?.user ?? null;
@@ -132,7 +143,12 @@ export interface StartOptions {
   pairingPhone?: string;
   /** Recebe o texto (já sanitizado) de cada linha de erro do Baileys. Só diagnóstico. */
   onBaileysError?(text: string): void;
+  /** Mensagens enviadas (mesma instância do SocketRef): atende o `getMessage` dos pedidos de reenvio. */
+  messageStore?: SentMessageStore;
 }
+
+/** TTL do contador de reenvio: o mesmo padrão do Baileys (1 h). */
+const MSG_RETRY_TTL_MS = 60 * 60_000;
 
 export interface BaileysConnection {
   stop(): Promise<void>;
@@ -146,6 +162,10 @@ export async function startBaileys(opts: StartOptions): Promise<BaileysConnectio
     ...(opts.onBaileysError ? { onError: opts.onBaileysError } : {}),
   });
   const groupCache = opts.groupCache ?? new GroupMetadataCache();
+  // Compartilhados entre os sockets: sobrevivem às reconexões (o padrão do
+  // Baileys é um cache novo por socket, que zera a cada queda).
+  const messageStore = opts.messageStore ?? new SentMessageStore();
+  const msgRetryCounterCache = new TtlCache(MSG_RETRY_TTL_MS, 5000);
   // Credenciais ficam só em disco (authDir); nada delas é logado.
   const { state, saveCreds } = await useMultiFileAuthState(opts.authDir);
   let version: [number, number, number] | undefined;
@@ -182,12 +202,16 @@ export async function startBaileys(opts: StartOptions): Promise<BaileysConnectio
       // recente — ver inbound.ts).
       syncFullHistory: false,
       cachedGroupMetadata: async (jid) => groupCache.get(jid),
-      getMessage: async () => undefined,
+      getMessage: messageStore.get,
+      msgRetryCounterCache,
     });
     const current = sock;
     diag?.attach(current.ws);
     if (opts.syncState) opts.syncState.pendingNotificationsReceived = false;
-    current.ev.on("creds.update", saveCreds);
+    // Sem catch, uma falha de disco ao salvar viraria promise rejeitada e derrubaria o processo.
+    current.ev.on("creds.update", () => {
+      saveCreds().catch((e: unknown) => log.error("falha ao salvar credenciais da sessão", errorFields(e)));
+    });
     current.ev.on("groups.update", (updates) => updates.forEach((u) => u.id && groupCache.invalidate(u.id)));
     current.ev.on("group-participants.update", (u) => groupCache.invalidate(u.id));
     let pairingRequested = false;
