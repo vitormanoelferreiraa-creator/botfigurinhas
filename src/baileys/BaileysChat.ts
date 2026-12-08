@@ -15,6 +15,7 @@ import {
 import type { ChatPort } from "../bot/ChatPort.ts";
 import { StickerError } from "../domain/types.ts";
 import { silentLogger, type Logger } from "../util/logger.ts";
+import { withTimeout } from "../util/timeout.ts";
 import { createBaileysLogger } from "./logger.ts";
 import { toNumber } from "./inbound.ts";
 import { analyzeRawSticker, findRawStickers, hasSoundStickerEnvelope, looksLikeAudioMessage } from "./rawProto.ts";
@@ -43,6 +44,31 @@ export class DestinationNotAllowedError extends Error {
   }
 }
 
+/** Operações com o WhatsApp que têm prazo (só a categoria vai para logs/callbacks). */
+export type WhatsAppOp = "send" | "upload" | "relay" | "react" | "read" | "download";
+
+/**
+ * Prazos padrão (ms). Sem eles, uma conexão "meio morta" (aberta, mas sem
+ * resposta) prende o envio para sempre e, com ele, a vaga da fila de jobs.
+ */
+export const WHATSAPP_TIMEOUTS_MS: Record<WhatsAppOp, number> = {
+  send: 60_000,
+  upload: 90_000,
+  relay: 60_000,
+  react: 20_000,
+  read: 20_000,
+  download: 120_000,
+};
+
+/** O WhatsApp não respondeu dentro do prazo. */
+export class WhatsAppTimeoutError extends StickerError {
+  readonly op: WhatsAppOp;
+  constructor(op: WhatsAppOp, ms: number) {
+    super("WHATSAPP_TIMEOUT", `WhatsApp sem resposta em ${ms} ms (${op})`, "O WhatsApp não respondeu a tempo. Tente de novo em instantes. 🔁");
+    this.op = op;
+  }
+}
+
 export interface BaileysChatOptions {
   /** Únicas conversas para onde é permitido enviar qualquer coisa (Set ou ChatAllowlist). */
   allowedChats: { has(chatId: string): boolean };
@@ -50,6 +76,10 @@ export interface BaileysChatOptions {
   /** Quantas mensagens manter em memória para responder/reagir/baixar. */
   cacheSize?: number;
   download?: MediaDownloader;
+  /** Prazos por operação (sobrescreve WHATSAPP_TIMEOUTS_MS). */
+  timeoutsMs?: Partial<Record<WhatsAppOp, number>>;
+  /** Avisado a cada prazo estourado (sinal de conexão travada para o watchdog). */
+  onTimeout?(op: WhatsAppOp): void;
 }
 
 /** Contexto (ex.: expiração de mensagens temporárias) da primeira parte que tiver um. */
@@ -78,9 +108,13 @@ export class BaileysChat implements ChatPort {
   private readonly expiration = new Map<string, number>();
   /** Ids das mensagens enviadas por este bot (figurinhas, textos, reações). */
   private readonly sentIds = new Set<string>();
+  private readonly timeouts: Record<WhatsAppOp, number>;
+  private readonly onTimeout: ((op: WhatsAppOp) => void) | undefined;
 
   constructor(sock: BaileysSocketLike, opts: BaileysChatOptions) {
     this.sock = sock;
+    this.timeouts = { ...WHATSAPP_TIMEOUTS_MS, ...opts.timeoutsMs };
+    this.onTimeout = opts.onTimeout;
     this.allowed = opts.allowedChats;
     this.log = opts.logger ?? silentLogger;
     this.cacheSize = opts.cacheSize ?? 500;
@@ -117,6 +151,19 @@ export class BaileysChat implements ChatPort {
     if (this.sentIds.size > this.cacheSize * 4) this.sentIds.delete(this.sentIds.values().next().value!);
   }
 
+  /** Executa uma operação do WhatsApp com prazo; estourado, avisa o watchdog e falha com WhatsAppTimeoutError. */
+  private timed<T>(op: WhatsAppOp, p: Promise<T>, onExpire?: () => void, ms = this.timeouts[op]): Promise<T> {
+    return withTimeout(p, ms, () => new WhatsAppTimeoutError(op, ms), () => {
+      onExpire?.();
+      this.log.warn("WhatsApp sem resposta no prazo", { op, ms });
+      try {
+        this.onTimeout?.(op);
+      } catch {
+        /* o aviso nunca pode quebrar o fluxo */
+      }
+    });
+  }
+
   private assertAllowed(chatId: string): void {
     if (!this.allowed.has(chatId)) throw new DestinationNotAllowedError(chatId);
   }
@@ -138,7 +185,7 @@ export class BaileysChat implements ChatPort {
     const messageId = generateMessageIDV2(this.sock.user?.id);
     this.recordSent(messageId);
     const options: MiscMessageGenerationOptions = { ...this.sendOptions(chatId, replyTo), messageId };
-    const sent = await this.sock.sendMessage(chatId, content, options);
+    const sent = await this.timed("send", this.sock.sendMessage(chatId, content, options));
     const id = sent?.key?.id;
     if (!sent || !id) throw new Error("Baileys não devolveu o id da mensagem enviada");
     this.recordSent(id);
@@ -201,9 +248,9 @@ export class BaileysChat implements ChatPort {
     installStickerAudioPatch();
     const media = { upload: sock.waUploadToServer, logger: createBaileysLogger(this.log) };
 
-    const audioMsg = (await prepareWAMessageMedia({ audio: await readFile(oggPath), mimetype: SOUND_STICKER_AUDIO_MIMETYPE, seconds: opts.seconds }, media))
+    const audioMsg = (await this.timed("upload", prepareWAMessageMedia({ audio: await readFile(oggPath), mimetype: SOUND_STICKER_AUDIO_MIMETYPE, seconds: opts.seconds }, media)))
       .audioMessage;
-    const stickerMsg = (await prepareWAMessageMedia({ sticker: await readFile(webpPath), isAnimated: opts.animated ?? true }, media)).stickerMessage;
+    const stickerMsg = (await this.timed("upload", prepareWAMessageMedia({ sticker: await readFile(webpPath), isAnimated: opts.animated ?? true }, media))).stickerMessage;
     if (!audioMsg?.mediaKey || !audioMsg.directPath || !stickerMsg?.fileSha256) {
       throw new Error("Upload da figurinha sonora incompleto");
     }
@@ -234,7 +281,7 @@ export class BaileysChat implements ChatPort {
 
       // Registra ANTES do relay: o eco pode chegar antes de o relay retornar.
       this.recordSent(id);
-      await sock.relayMessage(chatId, msg.message, { messageId: id });
+      await this.timed("relay", sock.relayMessage(chatId, msg.message, { messageId: id }));
       this.remember(msg);
       return id;
     } catch (e) {
@@ -249,13 +296,13 @@ export class BaileysChat implements ChatPort {
     if (!target) return;
     const reactionId = generateMessageIDV2(this.sock.user?.id);
     this.recordSent(reactionId);
-    const sent = await this.sock.sendMessage(chatId, { react: { text: emoji, key: target.key } }, { messageId: reactionId });
+    const sent = await this.timed("react", this.sock.sendMessage(chatId, { react: { text: emoji, key: target.key } }, { messageId: reactionId }));
     this.recordSent(sent?.key?.id);
   }
 
   async markRead(messageId: string): Promise<void> {
     const msg = this.cache.get(messageId);
-    if (msg) await this.sock.readMessages([msg.key]);
+    if (msg) await this.timed("read", this.sock.readMessages([msg.key]));
   }
 
   /** `mediaRef` é o id da mensagem recebida (ver baileys/inbound.ts). */
@@ -271,17 +318,25 @@ export class BaileysChat implements ChatPort {
     const declared = toNumber(media?.fileLength) ?? 0;
     if (declared > maxBytes) throw tooBig();
 
-    const chunks: Buffer[] = [];
-    let total = 0;
-    const stream = await this.download(msg);
-    for await (const chunk of stream) {
-      total += chunk.length;
-      if (total > maxBytes) {
-        (stream as { destroy?: () => void }).destroy?.();
-        throw tooBig();
+    // Um prazo só para o download inteiro (pedir o stream + ler tudo).
+    const started = Date.now();
+    const stream = await this.timed("download", this.download(msg));
+    const destroy = () => (stream as { destroy?: () => void }).destroy?.();
+    const read = async () => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of stream) {
+        total += chunk.length;
+        if (total > maxBytes) {
+          destroy();
+          throw tooBig();
+        }
+        chunks.push(Buffer.from(chunk));
       }
-      chunks.push(Buffer.from(chunk));
-    }
+      return chunks;
+    };
+    const left = Math.max(1, this.timeouts.download - (Date.now() - started));
+    const chunks = await this.timed("download", read(), destroy, left);
     return { data: Buffer.concat(chunks), mimeType: media?.mimetype ?? "video/mp4" };
   }
 }

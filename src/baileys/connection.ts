@@ -4,7 +4,6 @@ import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
-  useMultiFileAuthState,
   type AnyMessageContent,
   type GroupMetadata,
   type MiscMessageGenerationOptions,
@@ -19,6 +18,7 @@ import type { OfflineSyncDiagnostics } from "./offlineDiagnostics.ts";
 import { createBaileysLogger } from "./logger.ts";
 import type { BaileysSocketLike } from "./BaileysChat.ts";
 import { SentMessageStore, TtlCache } from "./messageStore.ts";
+import { useAtomicAuthState, type AuthStoreStats } from "./authStore.ts";
 
 /**
  * Referência estável ao socket atual. A cada reconexão o Baileys cria um socket
@@ -145,13 +145,29 @@ export interface StartOptions {
   onBaileysError?(text: string): void;
   /** Mensagens enviadas (mesma instância do SocketRef): atende o `getMessage` dos pedidos de reenvio. */
   messageStore?: SentMessageStore;
+  /** Arquivo da sessão ilegível encontrado e isolado (só a categoria). Só diagnóstico. */
+  onSessionFileCorrupt?(category: string): void;
 }
 
 /** TTL do contador de reenvio: o mesmo padrão do Baileys (1 h). */
 const MSG_RETRY_TTL_MS = 60 * 60_000;
 
+/** Prazo padrão para esperar as gravações da sessão ao encerrar. */
+export const SESSION_FLUSH_TIMEOUT_MS = 5000;
+
 export interface BaileysConnection {
+  /** Fecha o socket SEM deslogar e espera as gravações da sessão (até o prazo). */
   stop(): Promise<void>;
+  /** Espera as gravações pendentes da sessão (usado antes de qualquer encerramento). */
+  flushSession(timeoutMs?: number): Promise<boolean>;
+  /** Contadores do armazenamento da sessão (arquivos isolados, restaurações...). */
+  readonly sessionStats: AuthStoreStats;
+  /**
+   * Fecha o socket atual SEM deslogar; o fluxo normal de reconexão abre um
+   * novo com a mesma sessão (nunca dois ao mesmo tempo). false se encerrando
+   * ou se já há uma reconexão agendada.
+   */
+  restartSocket(reason: string): boolean;
 }
 
 export async function startBaileys(opts: StartOptions): Promise<BaileysConnection> {
@@ -166,8 +182,13 @@ export async function startBaileys(opts: StartOptions): Promise<BaileysConnectio
   // Baileys é um cache novo por socket, que zera a cada queda).
   const messageStore = opts.messageStore ?? new SentMessageStore();
   const msgRetryCounterCache = new TtlCache(MSG_RETRY_TTL_MS, 5000);
-  // Credenciais ficam só em disco (authDir); nada delas é logado.
-  const { state, saveCreds } = await useMultiFileAuthState(opts.authDir);
+  // Credenciais ficam só em disco (authDir); nada delas é logado. Gravação
+  // atômica e à prova de quedas: ver authStore.ts.
+  const store = await useAtomicAuthState(opts.authDir, {
+    logger: log.child({ component: "session" }),
+    ...(opts.onSessionFileCorrupt ? { onCorrupt: opts.onSessionFileCorrupt } : {}),
+  });
+  const { state, saveCreds } = store;
   let version: [number, number, number] | undefined;
   // Versão atual do WhatsApp Web primeiro: o WhatsApp recusa versões antigas
   // com 405, e a lista do GitHub do Baileys costuma ficar desatualizada.
@@ -254,22 +275,45 @@ export async function startBaileys(opts: StartOptions): Promise<BaileysConnectio
           opts.onFatal?.(action);
           return;
         }
+        if (code === DisconnectReason.badSession || code === DisconnectReason.multideviceMismatch) {
+          // Reconectar com o mesmo estado costuma repetir o erro: deixa a causa explícita no log.
+          log.error("sessão rejeitada pelo WhatsApp; se repetir, refaça o pareamento com BAILEYS_RESET_SESSION", { statusCode: code });
+        }
         const delay = code === DisconnectReason.restartRequired ? 0 : Math.min(30_000, 1000 * 2 ** attempt++);
         log.warn("conexão caiu; reconectando", { statusCode: code, inMs: delay });
-        timer = setTimeout(connect, delay);
+        timer = setTimeout(() => {
+          timer = undefined;
+          connect();
+        }, delay);
       }
     });
     opts.onSocket(current);
   };
 
   connect();
+  const flushSession = async (timeoutMs = SESSION_FLUSH_TIMEOUT_MS): Promise<boolean> => {
+    const ok = await store.flush(timeoutMs);
+    if (!ok) log.warn("sessão: gravações pendentes não terminaram no prazo do encerramento", { timeoutMs });
+    return ok;
+  };
   return {
+    sessionStats: store.stats,
+    flushSession,
+    restartSocket(reason) {
+      if (stopping || !sock || timer) return false;
+      log.warn("reiniciando o socket a pedido do watchdog", { reason });
+      // end() emite connection.update "close" (código indefinido → reconnect).
+      sock.end(new Error(`watchdog: ${reason}`));
+      return true;
+    },
     async stop() {
       stopping = true;
       if (timer) clearTimeout(timer);
       diag?.stop();
       // end() fecha a conexão SEM deslogar: a sessão continua válida.
       await sock?.end(undefined);
+      // O Baileys ainda grava chaves logo após fechar: espera o disco ficar quieto.
+      await flushSession();
     },
   };
 }

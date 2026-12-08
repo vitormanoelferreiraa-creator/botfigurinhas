@@ -45,7 +45,12 @@ const zeroWindow = (): Window => ({
   decryptErrorLines: 0,
 });
 
-const sumFailures = (w: Window) => Object.values(w.decryptFailures).reduce((a, b) => a + b, 0);
+/**
+ * Falhas que indicam sessão/chaves com problema. "absent" fica de fora: é a
+ * mensagem que o servidor entrega sem conteúdo cifrado (ex.: anúncios), não
+ * um defeito da sessão do bot.
+ */
+const sumFailures = (w: Window) => Object.entries(w.decryptFailures).reduce((a, [k, n]) => (k === "absent" ? a : a + n), 0);
 
 export interface HealthOptions {
   now?: () => number;
@@ -187,12 +192,28 @@ export class ConnectionHealth {
  * Log periódico da saúde (HEALTH_LOG_INTERVAL_S, padrão 300; 0 desliga).
  * Veredito diferente de "healthy" vai como warn. Timer `unref`.
  */
-export function startHealthMonitor(log: Logger, health: ConnectionHealth, intervalMs = 300_000): () => void {
+export interface HealthMonitorOptions {
+  /** Campos extras em cada linha (ex.: contadores do armazenamento da sessão). Só números/categorias. */
+  extra?: () => Record<string, unknown>;
+  /** Relatórios seguidos com "decrypt-failing" para declarar a sessão degradada. Padrão 2. */
+  degradedAfterReports?: number;
+}
+
+/** Texto fixo do alerta de sessão degradada (também usado nos testes). */
+export const SESSION_DEGRADED_MSG =
+  "sessão degradada: conectado, mas as mensagens não estão sendo descriptografadas. Se continuar, defina BAILEYS_RESET_SESSION com um valor novo e reinicie (a pasta antiga é guardada, não apagada) para parear de novo";
+
+export function startHealthMonitor(log: Logger, health: ConnectionHealth, intervalMs = 300_000, opts: HealthMonitorOptions = {}): () => void {
   if (!(intervalMs > 0)) return () => {};
+  const degradedAfter = Math.max(1, opts.degradedAfterReports ?? 2);
+  let failingStreak = 0;
   const timer = setInterval(() => {
-    const s = health.report();
+    const s = { ...health.report(), ...(opts.extra?.() ?? {}) };
     if (s.verdict === "healthy") log.info("saúde da conexão", s);
     else log.warn("saúde da conexão: atenção", s);
+    failingStreak = s.verdict === "decrypt-failing" ? failingStreak + 1 : 0;
+    // Uma vez por sequência: o aviso fica visível sem inundar o log.
+    if (failingStreak === degradedAfter) log.error(SESSION_DEGRADED_MSG, { reports: failingStreak, windowSec: s.windowSec, decryptFailures: (s.window as Window | undefined)?.decryptFailures });
   }, intervalMs);
   timer.unref();
   return () => clearInterval(timer);

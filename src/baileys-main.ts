@@ -14,8 +14,10 @@ import { SentMessageStore } from "./baileys/messageStore.ts";
 import { loadMusicConfig } from "./music/index.ts";
 import { OfflineSyncDiagnostics } from "./baileys/offlineDiagnostics.ts";
 import { ConnectionHealth, startHealthMonitor } from "./baileys/health.ts";
+import { ConnectionWatchdog } from "./baileys/watchdog.ts";
 import { auditAuthDir, auditJobsDir, diskFreeMb, touchPersistenceMarker } from "./util/startupAudit.ts";
 import { createLogger, errorFields } from "./util/logger.ts";
+import { resetSessionIfRequested, type AuthStoreStats } from "./baileys/authStore.ts";
 import { FFMPEG_PATH, FFPROBE_PATH } from "./media/ffmpeg.ts";
 import { errorDetails, installFatalHandlers, logBinaryChecks, startMemoryMonitor, startupInfo, writeFatalLine } from "./util/processDiagnostics.ts";
 
@@ -23,7 +25,9 @@ const SVC = { svc: "sticker-ai-baileys" };
 // Antes de tudo: exceções/rejeições não tratadas e o código de saída vão para o log.
 // Exceções e rejeições do nosso código encerram com código 1, como o Node faria.
 // Rejeições do Baileys viram aviso, até um limite por janela de tempo.
-installFatalHandlers(SVC);
+// Retorna o controle do encerramento: depois que a conexão existe, todo
+// encerramento por erro espera a sessão terminar de gravar (com prazo).
+const fatal = installFatalHandlers(SVC);
 
 async function main(): Promise<void> {
   const log = createLogger(SVC);
@@ -32,6 +36,12 @@ async function main(): Promise<void> {
   log.info("processo iniciado", startupInfo());
   const cfg = loadConfig();
   const bcfg = loadBaileysConfig(cfg.dataDir, { requireGroups: true });
+
+  // Reset manual e reversível da sessão (só quando BAILEYS_RESET_SESSION tem um valor novo).
+  // Falhar aqui nunca impede a subida: segue com a sessão atual.
+  await resetSessionIfRequested(bcfg.authDir, cfg.dataDir, process.env.BAILEYS_RESET_SESSION, log).catch((e) =>
+    log.error("sessão: falha no reset manual; seguindo com a sessão atual", errorDetails(e)),
+  );
 
   // Memória a cada MEMORY_LOG_INTERVAL_S (padrão 60 s; 0 desliga).
   const memEvery = Number(process.env.MEMORY_LOG_INTERVAL_S ?? 60);
@@ -49,14 +59,28 @@ async function main(): Promise<void> {
   // Saúde da conexão a cada HEALTH_LOG_INTERVAL_S (padrão 300 s; 0 desliga). Só observa.
   const health = new ConnectionHealth();
   const healthEvery = Number(process.env.HEALTH_LOG_INTERVAL_S ?? 300);
-  startHealthMonitor(log.child({ component: "health" }), health, Number.isFinite(healthEvery) ? healthEvery * 1000 : 300_000);
+  let sessionStats: AuthStoreStats | undefined;
+  startHealthMonitor(log.child({ component: "health" }), health, Number.isFinite(healthEvery) ? healthEvery * 1000 : 300_000, {
+    // Só contadores do armazenamento da sessão (nunca nomes de arquivo ou conteúdo).
+    extra: () => (sessionStats ? { session: { corruptIsolated: sessionStats.corrupt, writeErrors: sessionStats.writeErrors } } : {}),
+  });
 
   // Mesma instância no SocketRef (grava o que é enviado) e no getMessage (atende reenvios).
   const messageStore = new SentMessageStore();
   const ref = new SocketRef(messageStore);
   const groupCache = new GroupMetadataCache();
   const syncState = new OfflineSyncState();
-  const app = buildBaileysApp(cfg, bcfg, log, ref, { syncState, music: loadMusicConfig(cfg.dataDir) });
+  // Watchdog (BAILEYS_WATCHDOG, padrão ligado; "0" desliga): reinicia só o
+  // socket quando a conexão fica aberta mas muda ou travada. Nunca mexe na sessão.
+  let restartSocket: ((reason: string) => boolean) | undefined;
+  const watchdog = process.env.BAILEYS_WATCHDOG === "0"
+    ? undefined
+    : new ConnectionWatchdog({ health, logger: log.child({ component: "watchdog" }), restart: (reason) => restartSocket?.(reason) ?? false });
+  const app = buildBaileysApp(cfg, bcfg, log, ref, {
+    syncState,
+    music: loadMusicConfig(cfg.dataDir),
+    ...(watchdog ? { onWhatsAppTimeout: () => watchdog.onTimeout() } : {}),
+  });
 
   log.info("Sticker AI (Baileys) iniciando", {
     groups: [...bcfg.groupJids],
@@ -65,9 +89,11 @@ async function main(): Promise<void> {
     nativeSoundStickers: app.delivery.nativeSoundStickersSupported,
     selfTest: !!bcfg.selfTest,
     stickerFit: cfg.stickerFit,
+    stickerMaxKb: Math.round(cfg.stickerMaxBytes / 1024),
     allowFromMeInGroups: bcfg.allowFromMe,
     appendMaxAgeSec: bcfg.appendMaxAgeSec,
     offlineDiagnostics: !!bcfg.offlineDiagnostics,
+    watchdog: !!watchdog,
   });
   if (bcfg.selfTest) {
     log.warn("MODO DE TESTE ativo: vídeos com o comando no chat 'Mensagem para você' deste número também são processados");
@@ -113,9 +139,15 @@ async function main(): Promise<void> {
     onFatal(action) {
       ref.clear();
       log.error("processo encerrando: sessão inutilizável (sem reconexão automática)", { action });
-      process.exit(1);
+      // Espera a sessão terminar de gravar antes de sair (ver setBeforeExit abaixo).
+      fatal.exit(1);
     },
   });
+  sessionStats = conn.sessionStats;
+  restartSocket = (reason) => conn.restartSocket(reason);
+  watchdog?.start();
+  // Qualquer encerramento por erro daqui em diante espera as gravações da sessão (até 5 s).
+  fatal.setBeforeExit(() => conn.flushSession(4000), 5000);
 
   const stop = (signal: NodeJS.Signals) => async () => {
     // Encerramento pedido de fora (painel da Discloud, Ctrl+C, falta de recurso no host).

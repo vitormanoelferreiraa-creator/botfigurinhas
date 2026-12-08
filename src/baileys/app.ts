@@ -5,7 +5,7 @@ import { StickerBot } from "../bot/StickerBot.ts";
 import { StickerDeliveryService } from "../delivery/StickerDeliveryService.ts";
 import { NativeSoundStickerProvider } from "../delivery/NativeSoundStickerProvider.ts";
 import { errorFields, type Logger } from "../util/logger.ts";
-import { BaileysChat, type BaileysSocketLike, type MediaDownloader } from "./BaileysChat.ts";
+import { BaileysChat, type BaileysChatOptions, type BaileysSocketLike, type MediaDownloader } from "./BaileysChat.ts";
 import { BaileysStickerAndAudioProvider } from "./BaileysStickerAndAudioProvider.ts";
 import { BaileysSoundStickerProvider } from "./BaileysSoundStickerProvider.ts";
 import { messageAgeSec, toInboundEvent, type InboundFilter } from "./inbound.ts";
@@ -72,12 +72,17 @@ export function buildBaileysApp(
   bcfg: BaileysConfig,
   logger: Logger,
   socket: BaileysSocketLike,
-  opts: { syncState?: UpsertDeps["syncState"]; download?: MediaDownloader; music?: MusicConfig } = {},
+  opts: { syncState?: UpsertDeps["syncState"]; download?: MediaDownloader; music?: MusicConfig; onWhatsAppTimeout?: BaileysChatOptions["onTimeout"] } = {},
 ) {
   const { jobs, composer } = buildCore(cfg, logger);
   // Mesma lista nas três barreiras: entrada, bot e envio.
   const allowlist = new ChatAllowlist(bcfg.groupJids, { selfTest: !!bcfg.selfTest, user: () => socket.user });
-  const chat = new BaileysChat(socket, { allowedChats: allowlist, logger, ...(opts.download ? { download: opts.download } : {}) });
+  const chat = new BaileysChat(socket, {
+    allowedChats: allowlist,
+    logger,
+    ...(opts.download ? { download: opts.download } : {}),
+    ...(opts.onWhatsAppTimeout ? { onTimeout: opts.onWhatsAppTimeout } : {}),
+  });
   // Figurinha sonora em mensagem única (padrão; formato do app #134). Nesse
   // modo o provider de figurinha + nota de voz não é registrado, para nunca
   // cair no envio separado de áudio. BAILEYS_SOUND_STICKER=0 volta ao antigo.

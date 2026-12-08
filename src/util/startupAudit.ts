@@ -35,6 +35,8 @@ export interface AuthIntegrity {
   byCategory: Record<string, { files: number; invalid: number }>;
   creds: { present: boolean; valid: boolean; registered?: boolean; hasAccount?: boolean };
   newestWriteSecAgo?: number;
+  /** Arquivos em `.corrupt/` (isolados por estarem ilegíveis em execuções anteriores). */
+  quarantinedFiles?: number;
 }
 
 export async function auditAuthDir(dir: string, now = Date.now()): Promise<AuthIntegrity> {
@@ -61,8 +63,11 @@ export async function auditAuthDir(dir: string, now = Date.now()): Promise<AuthI
     let parsed: unknown;
     try {
       const text = await readFile(path, "utf8");
+      if (!text.trim()) throw new Error("vazio");
+      // Qualquer JSON válido é legível: os `lid-mapping` do Baileys v7, por
+      // exemplo, guardam só um texto. Antes, eles contavam como "ilegíveis".
       parsed = JSON.parse(text);
-      if (parsed === null || typeof parsed !== "object") throw new Error("não é objeto");
+      if (cat === "creds" && (parsed === null || typeof parsed !== "object")) throw new Error("creds não é objeto");
     } catch {
       out.invalid++;
       c.invalid++;
@@ -79,6 +84,9 @@ export async function auditAuthDir(dir: string, now = Date.now()): Promise<AuthI
     }
   }
   if (newest) out.newestWriteSecAgo = Math.round((now - newest) / 1000);
+  // Arquivos ilegíveis já isolados pelo armazenamento da sessão (baileys/authStore.ts).
+  const isolated = await readdir(join(dir, ".corrupt")).catch(() => undefined);
+  if (isolated) out.quarantinedFiles = isolated.length;
   return out;
 }
 

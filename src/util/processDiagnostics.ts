@@ -30,7 +30,7 @@ export function errorDetails(err: unknown): Record<string, unknown> {
 }
 
 /** Variáveis cuja PRESENÇA é registrada na inicialização (nunca o valor). */
-export const STARTUP_ENV_KEYS = ["BAILEYS_GROUP_JIDS", "BAILEYS_SELF_TEST", "BAILEYS_ALLOW_FROM_ME", "BAILEYS_COMMAND", "DATA_DIR", "FFMPEG_PATH", "FFPROBE_PATH"];
+export const STARTUP_ENV_KEYS = ["BAILEYS_GROUP_JIDS", "BAILEYS_RESET_SESSION", "BAILEYS_SELF_TEST", "BAILEYS_ALLOW_FROM_ME", "BAILEYS_COMMAND", "DATA_DIR", "FFMPEG_PATH", "FFPROBE_PATH"];
 
 /** Ambiente de execução: versão do Node, plataforma, limite de memória e presença das variáveis. */
 export function startupInfo(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): Record<string, unknown> {
@@ -109,18 +109,48 @@ function writeWarnLine(msg: string, fields: Record<string, unknown>, base: Recor
  * janela de tempo. Acima do limite, o processo encerra como antes, para não
  * ficar rodando quebrado.
  */
+export interface FatalHandlers {
+  /**
+   * Tarefa rápida para rodar ANTES de encerrar por erro (ex.: terminar de
+   * gravar a sessão do WhatsApp). Tem prazo: passado `timeoutMs`, encerra
+   * assim mesmo. Sem tarefa registrada, o encerramento é imediato, como antes.
+   */
+  setBeforeExit(fn: (() => Promise<unknown>) | undefined, timeoutMs?: number): void;
+  /** Encerra com `code`, rodando a tarefa acima (uma vez só). */
+  exit(code: number): void;
+}
+
 export function installFatalHandlers(
   base: Record<string, unknown>,
   proc: ProcessLike = process as unknown as ProcessLike,
   opts: FatalHandlerOptions = {},
-): void {
+): FatalHandlers {
   const max = opts.maxToleratedRejections ?? 20;
   const windowMs = opts.toleranceWindowMs ?? 10 * 60_000;
   const now = opts.now ?? Date.now;
   let tolerated: number[] = [];
+  let beforeExit: { fn: () => Promise<unknown>; timeoutMs: number } | undefined;
+  let exiting = false;
+  const exit = (code: number) => {
+    if (!beforeExit) {
+      proc.exit(code);
+      return;
+    }
+    if (exiting) return; // a tarefa já está rodando; o primeiro pedido decide o código
+    exiting = true;
+    const { fn, timeoutMs } = beforeExit;
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<void>((r) => {
+      timer = setTimeout(r, timeoutMs);
+    });
+    void Promise.race([Promise.resolve().then(fn).catch(() => {}), deadline]).then(() => {
+      clearTimeout(timer);
+      proc.exit(code);
+    });
+  };
   proc.on("uncaughtException", (err, origin) => {
     writeFatalLine("processo encerrando: exceção não tratada", { origin, ...errorDetails(err) }, base);
-    proc.exit(1);
+    exit(1);
   });
   proc.on("unhandledRejection", (reason) => {
     if (isBaileysRejection(reason)) {
@@ -132,11 +162,11 @@ export function installFatalHandlers(
         return;
       }
       writeFatalLine("processo encerrando: rejeições do Baileys acima do limite", { ...errorDetails(reason), recentCount: tolerated.length, limit: max, windowMs }, base);
-      proc.exit(1);
+      exit(1);
       return;
     }
     writeFatalLine("processo encerrando: promise rejeitada sem tratamento", errorDetails(reason), base);
-    proc.exit(1);
+    exit(1);
   });
   proc.on("exit", (code) => {
     const mem = process.memoryUsage();
@@ -147,6 +177,12 @@ export function installFatalHandlers(
       /* ignora */
     }
   });
+  return {
+    setBeforeExit(fn, timeoutMs = 5000) {
+      beforeExit = fn ? { fn, timeoutMs } : undefined;
+    },
+    exit,
+  };
 }
 
 /** Amostra de memória (MB). */
