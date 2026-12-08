@@ -11,6 +11,9 @@ import type {
 
 import { existsSync } from "node:fs";
 const localYtDlp = path.resolve(process.cwd(), process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp");
+if (process.platform !== "win32" && existsSync(localYtDlp)) {
+  try { fs.chmodSync(localYtDlp, 0o755);} catch {}
+}
 const ytDlpBin = existsSync(localYtDlp) ? localYtDlp : "yt-dlp";
 
 
