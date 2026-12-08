@@ -112,7 +112,8 @@ test("fonte: item vira uma faixa por arquivo, no melhor formato (MP3 > Ogg), com
   assert.equal(c[0]!.fileUrl, "https://archive.org/download/album-x/01%20-%20Soriano%20-%20Intro%20Moonlight.mp3");
   assert.equal(c[1]!.fileUrl, "https://archive.org/download/album-x/02%20-%20Soriano%20-%20Pour%20Toi.ogg");
   assert.equal(c[0]!.shareUrl, "https://archive.org/details/album-x");
-  assert.equal(c[0]!.license?.kind === "cc" && c[0]!.license.code, "by");
+  const l0 = c[0]!.license;
+  assert.equal(typeof l0 === "object" && l0.kind === "cc" && l0.code, "by");
   assert.ok(c.every((x) => x.downloadAllowed));
   const search = new URL(api.urls[0]!).searchParams;
   assert.match(search.get("q")!, /^mediatype:audio AND licenseurl:\*creativecommons\* AND creator:\(soriano~\)/);

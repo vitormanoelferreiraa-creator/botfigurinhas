@@ -103,7 +103,7 @@ test("busca: consulta só os acervos configurados e lê título, autor, duraçã
   assert.equal(found.length, 1, "freesound fica de fora");
   const c = found[0]!;
   assert.deepEqual(
-    [c.sourceId, c.key, c.title, c.artist, c.durationSec, c.downloadAllowed, c.origin, c.shareUrl, c.license?.kind, c.fileUrl],
+    [c.sourceId, c.key, c.title, c.artist, c.durationSec, c.downloadAllowed, c.origin, c.shareUrl, (typeof c.license === "object" ? c.license.kind : c.license), c.fileUrl],
     ["openverse", "ov-1", "Moonlight Drive", "Blue Sky", 200, true, "jamendo", "https://www.jamendo.com/track/1", "cc", fileUrl("prod-1.storage.jamendo.com", "/1.mp3")],
   );
 });
@@ -129,7 +129,7 @@ test("busca: arquivo fora dos domínios, endereço com IP, sem autor ou com lice
     ov({ id: "e", license: "by", license_url: "https://creativecommons.org/licenses/by-nd/4.0/" }),
   ]);
   const found = await source(api.fn).find({ text: "x", label: "texto" });
-  assert.deepEqual(found.map((c) => [c.key, c.downloadAllowed, !!c.fileUrl, c.license?.kind]), [
+  assert.deepEqual(found.map((c) => [c.key, c.downloadAllowed, !!c.fileUrl, (typeof c.license === "object" ? c.license.kind : c.license)]), [
     ["a", false, false, "cc"],
     ["b", false, false, "cc"],
     ["c", false, true, "cc"],

@@ -107,6 +107,8 @@ export class MusicService {
 
   /** O candidato pode ser tentado (licença, permissão e duração)? Devolve o motivo se não. */
   private blocker(c: AudioCandidate): MusicErrorCode | undefined {
+    // Sem licença nenhuma (fonte não informou) = recusa; "unknown" é declarado pela própria fonte.
+    if (!c.license) return "NOT_AUTHORIZED";
     if (isKnownLicense(c.license) && !allowsRedistribution(c.license)) return "NOT_AUTHORIZED";
     if (c.downloadAllowed === false) return "DOWNLOAD_UNAVAILABLE";
     if (c.durationSec !== undefined && c.durationSec > this.d.maxDurationSec) return "TOO_LONG";

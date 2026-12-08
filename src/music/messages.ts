@@ -37,7 +37,7 @@ export const MUSIC_MESSAGES = {
     return [
       `🎵 *${c.title}* — ${c.artist}${d ? ` (${d})` : ""}`,
       `Fonte: ${sourceLabel(c)}${c.shareUrl ? ` · ${c.shareUrl}` : ""}`,
-      `Licença: ${licenseLabel(c.license)}`,
+      `Licença: ${licenseLabel(c.license === "unknown" ? undefined : c.license)}`,
     ].join("\n");
   },
   errors: {

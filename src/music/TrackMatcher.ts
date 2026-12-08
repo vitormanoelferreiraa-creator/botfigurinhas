@@ -375,8 +375,9 @@ function identityKey(c: AudioCandidate): string {
   return `${artistTokens(c.artist).join(" ")}|${titleTokens(c.title).join(" ")}`;
 }
 
+/** Download liberado E licença conhecida ("unknown" não conta). */
 function isReleasable(c: AudioCandidate): boolean {
-  return c.downloadAllowed && !!c.license;
+  return !!c.downloadAllowed && !!c.license && c.license !== "unknown";
 }
 
 /**

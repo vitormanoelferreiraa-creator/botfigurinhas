@@ -20,7 +20,7 @@ test("biblioteca local: acha, copia, respeita o limite; pasta ausente = vazia", 
   await writeFile(join(lib, "Outro - Nada a ver.ogg"), "x");
   const src = new LocalLibrarySource({ dir: lib, probeDuration: async () => 200 });
   const found = await src.find({ text: "blue sky moonlight drive", label: "texto" });
-  assert.deepEqual(found.map((c) => [c.title, c.durationSec, c.downloadAllowed, c.license?.kind]), [["Moonlight Drive", 200, true, "owner"]]);
+  assert.deepEqual(found.map((c) => [c.title, c.durationSec, c.downloadAllowed, (typeof c.license === "object" ? c.license.kind : c.license)]), [["Moonlight Drive", 200, true, "owner"]]);
   const out = join(dir, "out");
   await mkdir(out);
   const f = await src.fetch(found[0]!, out, 1024);

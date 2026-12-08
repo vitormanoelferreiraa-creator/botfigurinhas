@@ -181,7 +181,7 @@ test("fonte de links: desligada ou sem lista → URL_NOT_ALLOWED sem baixar", as
 test("serviço com link: sem fonte → URL_NOT_ALLOWED; falha de rede → URL_UNREACHABLE; sucesso só depois de validar", async () => {
   const dir = await tempDir();
   const prepared: string[] = [];
-  const preparer: AudioPreparer = { prepare: async (f, l) => (prepared.push(l.kind), { ...f, durationSec: 3, converted: false }) };
+  const preparer: AudioPreparer = { prepare: async (f, l) => (prepared.push(typeof l === "object" ? l.kind : String(l)), { ...f, durationSec: 3, converted: false }) };
   const base = { sources: [], preparer, maxBytes: 1e6, maxDurationSec: 600 };
   await rejectsWith(new MusicService(base).obtainFromUrl("https://a.com/x.mp3", dir), "URL_NOT_ALLOWED");
   const offline = { fetch: async () => Promise.reject(new HttpError(503, "x")) };
