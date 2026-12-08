@@ -32,7 +32,16 @@ function execYtDlp(
       return reject(new Error("Operação cancelada pelo AbortSignal."));
     }
 
-    const child = spawn(bin, args, { windowsHide: true });
+    const cookiesPath = process.env.YTDLP_COOKIES ?? "/home/node/cookies/cookies.txt";
+    const withCookies = existsSync(cookiesPath) && !args.includes("--cookies") ? ["--cookies", cookiesPath, ...args] : args;
+    // Mesmas opções do /home/node/.config/yt-dlp/config do servidor, agora no código
+    // (aquele arquivo fica fora do projeto e some se o app for recriado).
+    const runtimeArgs = [
+      ...(withCookies.includes("--js-runtimes") ? [] : ["--js-runtimes", "node"]),
+      ...(withCookies.includes("--remote-components") ? [] : ["--remote-components", "ejs:github"]),
+    ];
+    const finalArgs = [...runtimeArgs, ...withCookies];
+    const child = spawn(bin, finalArgs, { windowsHide: true });
     let stdout = "";
     let stderr = "";
 
@@ -73,7 +82,7 @@ export class YouTubeSource implements AudioSource {
   private readonly maxDurationSec?: number;
 
   constructor(opts: YouTubeSourceOptions = {}) {
-    this.ytDlpBin = opts.ytDlpBin ?? "yt-dlp";
+    this.ytDlpBin = opts.ytDlpBin ?? ytDlpBin;
     this.maxDurationSec = opts.maxDurationSec;
   }
 
