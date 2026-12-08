@@ -52,6 +52,8 @@ export type PlanStep =
 /** ln(tamanho) por ponto de qualidade quando só há uma medição no fps (medido: 0,009–0,017). */
 const DEFAULT_LOG_SLOPE = 0.013;
 const MIN_LOG_SLOPE = 0.004;
+/** Fração mínima do limite para aceitar parar por proximidade de qualidade. */
+const MIN_SETTLED_FILL = 0.75;
 /** tamanho ∝ fps^0,95 (medido: 0,92–0,97). */
 const FPS_EXPONENT = 0.95;
 
@@ -84,7 +86,7 @@ export class EncodeRatePlanner {
       if (!floorMeasured && history.length < p.maxEncodes) return { kind: "encode", attempt: { fps: lowest, quality: p.qualityFloor } };
       const bestFit = this.best(fits);
       if (bestFit) return { kind: "done", best: bestFit };
-      const atFloor = floorMeasured?.sizeBytes ?? this.predictSize(history, lowest, p.qualityFloor);
+      const atFloor = floorMeasured?.sizeBytes ?? this.predictSize(history, lowest, p.qualityFloor, target);
       return { kind: "too-large", bytesPerSecondAtFloor: atFloor / Math.max(0.1, durationSec) };
     }
 
@@ -96,11 +98,20 @@ export class EncodeRatePlanner {
     let q = chosen.q;
     // Mantém a proposta dentro do intervalo já medido (fit < q < over).
     if (q >= overQ) q = Math.floor((Math.max(fitQ, p.qualityFloor - 1) + overQ) / 2);
+    // Já cercado (cabe em fitQ, estoura em overQ) e a última tentativa neste fps
+    // estourou: a interpolação está errando sempre para o mesmo lado (a curva é
+    // muito íngreme perto de q0) → bissecção, que garante convergência.
+    const lastSame = sameFps[sameFps.length - 1];
+    if (fitQ >= 0 && overQ < Infinity && lastSame && lastSame.sizeBytes > maxBytes) q = Math.min(q, Math.floor((fitQ + overQ) / 2));
     if (fitQ >= 0 && q <= fitQ) q = fitQ;
-    const settled = fitQ >= 0 && (q - fitQ <= p.qualityTolerance || overQ - fitQ <= p.qualityTolerance || fitQ >= p.qualityMax);
+    // "Perto o bastante" em pontos de qualidade só vale se o resultado já usa boa
+    // parte do limite: perto de q0, 4 pontos chegam a dobrar o tamanho.
+    const fitSize = Math.max(0, ...sameFps.filter((h) => h.quality === fitQ && h.sizeBytes <= maxBytes).map((h) => h.sizeBytes));
+    const close = (q - fitQ <= p.qualityTolerance || overQ - fitQ <= p.qualityTolerance) && fitSize >= maxBytes * MIN_SETTLED_FILL;
+    const settled = fitQ >= 0 && (close || overQ - fitQ <= 1 || fitQ >= p.qualityMax);
     if (bestFit && (settled || history.length >= p.maxEncodes || (bestFit.fps > chosen.fps))) return { kind: "done", best: bestFit };
     if (history.length >= p.maxEncodes) {
-      return { kind: "too-large", bytesPerSecondAtFloor: this.predictSize(history, lowest, p.qualityFloor) / Math.max(0.1, durationSec) };
+      return { kind: "too-large", bytesPerSecondAtFloor: this.predictSize(history, lowest, p.qualityFloor, target) / Math.max(0.1, durationSec) };
     }
     if (history.some((h) => h.fps === chosen.fps && h.quality === q)) {
       // Proposta repetida: o modelo não tem o que acrescentar.
@@ -115,41 +126,68 @@ export class EncodeRatePlanner {
     return [...fits].sort((a, b) => b.fps - a.fps || b.quality - a.quality)[0];
   }
 
-  /** Inclinação de ln(tamanho) x qualidade, medida no fps mais próximo com 2+ pontos. */
-  private slope(history: readonly Measured[], fps: number): number {
+  /**
+   * Inclinação de ln(tamanho) x qualidade, medida no fps mais próximo com 2+
+   * pontos. A curva NÃO é reta: em qualidade baixa ela é bem mais íngreme
+   * (medido em movimento intenso: 0,084 entre q0 e q16; 0,023 entre q16 e q53).
+   * Por isso usa a secante do par vizinho que cerca `target`; sem par que
+   * cerque, o par mais próximo de `target`.
+   */
+  private slope(history: readonly Measured[], fps: number, target: number): number {
     const byFps = new Map<number, Measured[]>();
     for (const h of history) byFps.set(h.fps, [...(byFps.get(h.fps) ?? []), h]);
     const groups = [...byFps.entries()].filter(([, g]) => new Set(g.map((x) => x.quality)).size >= 2).sort((a, b) => Math.abs(a[0] - fps) - Math.abs(b[0] - fps));
-    const g = groups[0]?.[1];
-    if (!g) return DEFAULT_LOG_SLOPE;
-    // Secante entre os dois pontos de qualidade mais próximos do alvo típico.
+    // Sem 2 qualidades no mesmo fps: usa pontos de fps diferentes, normalizados
+    // para `fps` pelo FPS_EXPONENT (melhor que a inclinação genérica).
+    const g = groups[0]?.[1] ?? history.map((h) => ({ ...h, fps, sizeBytes: h.sizeBytes * Math.pow(fps / h.fps, FPS_EXPONENT) }));
     const s = [...g].sort((a, b) => a.quality - b.quality);
-    const a = s[s.length - 2]!;
-    const b = s[s.length - 1]!;
+    const lt = Math.log(target);
+    let pair: [Measured, Measured] | undefined;
+    let pairDist = Infinity;
+    for (let i = 1; i < s.length; i++) {
+      const a = s[i - 1]!;
+      const b = s[i]!;
+      if (a.quality === b.quality) continue;
+      const la = Math.log(a.sizeBytes);
+      const lb = Math.log(b.sizeBytes);
+      const dist = Math.min(la, lb) <= lt && lt <= Math.max(la, lb) ? 0 : Math.min(Math.abs(la - lt), Math.abs(lb - lt));
+      if (dist < pairDist) {
+        pair = [a, b];
+        pairDist = dist;
+      }
+    }
+    if (!pair) return DEFAULT_LOG_SLOPE;
+    const [a, b] = pair;
     const k = (Math.log(b.sizeBytes) - Math.log(a.sizeBytes)) / (b.quality - a.quality);
     return Number.isFinite(k) ? Math.max(MIN_LOG_SLOPE, k) : DEFAULT_LOG_SLOPE;
   }
 
   /**
-   * Medição de referência para prever outro ponto: o fps mais próximo; no
-   * empate, a medição MAIS RECENTE (está mais perto da solução que a primeira).
+   * Medição de referência para prever outro ponto: o fps mais próximo; entre
+   * as desse fps, a de tamanho mais próximo de `target` (no empate, a mais
+   * recente).
    */
-  private anchor(history: readonly Measured[], fps: number): Measured {
-    let best = history[0]!;
-    for (const h of history) if (Math.abs(h.fps - fps) <= Math.abs(best.fps - fps)) best = h;
-    return best;
+  private anchor(history: readonly Measured[], fps: number, target: number): Measured {
+    const dFps = Math.min(...history.map((h) => Math.abs(h.fps - fps)));
+    const lt = Math.log(target);
+    let best: Measured | undefined;
+    for (const h of history) {
+      if (Math.abs(h.fps - fps) !== dFps) continue;
+      if (!best || Math.abs(Math.log(h.sizeBytes) - lt) <= Math.abs(Math.log(best.sizeBytes) - lt)) best = h;
+    }
+    return best!;
   }
 
-  predictSize(history: readonly Measured[], fps: number, quality: number): number {
-    const a = this.anchor(history, fps);
-    const k = this.slope(history, fps);
+  predictSize(history: readonly Measured[], fps: number, quality: number, target: number): number {
+    const a = this.anchor(history, fps, target);
+    const k = this.slope(history, fps, target);
     return a.sizeBytes * Math.pow(fps / a.fps, FPS_EXPONENT) * Math.exp(k * (quality - a.quality));
   }
 
   /** Maior qualidade prevista que cabe em `target` bytes no fps dado. */
   predictQuality(history: readonly Measured[], fps: number, target: number): number {
-    const a = this.anchor(history, fps);
-    const k = this.slope(history, fps);
+    const a = this.anchor(history, fps, target);
+    const k = this.slope(history, fps, target);
     const scaled = a.sizeBytes * Math.pow(fps / a.fps, FPS_EXPONENT);
     return a.quality + Math.log(target / scaled) / k;
   }

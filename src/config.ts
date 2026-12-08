@@ -36,6 +36,8 @@ export interface AppConfig {
   qualityMetrics: boolean;
   /** STICKER_FIT: "encaixe" (padrão, vídeo inteiro com fundo transparente) ou "corte" (backup, preenche o quadro). */
   stickerFit: StickerFit;
+  /** STICKER_MAX_KB: tamanho máximo da figurinha animada (padrão 500, teto 1300). */
+  stickerMaxBytes: number;
   linkAudioToSticker: boolean;
   whatsapp: WhatsAppConfig;
 }
@@ -68,6 +70,7 @@ export function loadConfig(): AppConfig {
     maxSegmentSeconds,
     qualityMetrics: bool("STICKER_QUALITY_METRICS", false),
     stickerFit: parseStickerFit(process.env.STICKER_FIT),
+    stickerMaxBytes: stickerMaxBytes(),
     linkAudioToSticker: bool("LINK_AUDIO_TO_STICKER", true),
     whatsapp: {
       accessToken: process.env.WHATSAPP_ACCESS_TOKEN ?? "",
@@ -77,6 +80,15 @@ export function loadConfig(): AppConfig {
       apiVersion: process.env.WHATSAPP_API_VERSION ?? "v23.0",
     },
   };
+}
+
+function stickerMaxBytes(): number {
+  const kb = num("STICKER_MAX_KB", STICKER_LIMITS.animatedMaxBytes / 1024);
+  const ceiling = STICKER_LIMITS.animatedMaxBytesCeiling / 1024;
+  if (kb < 100 || kb > ceiling) {
+    throw new Error(`STICKER_MAX_KB deve estar entre 100 e ${ceiling} (acima de ~1400 KB a figurinha pode não tocar)`);
+  }
+  return Math.round(kb * 1024);
 }
 
 // ---------------- Baileys (integração adicional) ----------------

@@ -42,6 +42,8 @@ export interface EncodeReport {
   attempts: EncodeAttemptRecord[];
   totalMs: number;
   source: { width: number; height: number; fps: number } | null;
+  /** Limite de tamanho usado nesta codificação (STICKER_MAX_KB). */
+  maxBytes?: number;
 }
 
 /** Métricas objetivas contra o vídeo original (mesmo trecho, enquadramento e escala). */

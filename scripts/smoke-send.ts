@@ -40,7 +40,7 @@ const api = new CloudApiClient(cfg.whatsapp);
 const native = new NativeSoundStickerProvider();
 const delivery = new StickerDeliveryService([native, new SeparateStickerAndAudioProvider(api, { linkAudioToSticker: cfg.linkAudioToSticker })], log);
 
-const pkg = await new SoundStickerComposer({ logger: log, maxSegmentSeconds: cfg.maxSegmentSeconds }).compose(
+const pkg = await new SoundStickerComposer({ logger: log, maxSegmentSeconds: cfg.maxSegmentSeconds, maxBytes: cfg.stickerMaxBytes }).compose(
   "smoke",
   resolve(input),
   await mkdtemp(join(tmpdir(), "sticker-smoke-")),

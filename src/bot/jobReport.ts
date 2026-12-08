@@ -18,7 +18,7 @@ export function formatJobReport(pkg: SoundStickerPackage, totalMs: number): stri
       (s.limitedBy ? ` (pedido: ${n(s.limitedBy.requestedDurationSec)} s; reduzido pelo limite de tamanho)` : ""),
     `• Animação: ${n(a.durationMs / 1000, 2)} s · ${a.frameCount} quadros · ${a.fps} fps` + (src ? ` (origem ${n(src.fps)} fps)` : ""),
     `• Imagem: ${a.width}x${a.height}` + (src ? ` (origem ${src.width}x${src.height})` : "") + ` · qualidade WebP ${a.quality}`,
-    `• Tamanho: ${n(a.sizeBytes / 1024, 0)} KB de 500 KB`,
+    `• Tamanho: ${n(a.sizeBytes / 1024, 0)} KB de ${n((a.encoder?.maxBytes ?? 500 * 1024) / 1024, 0)} KB`,
     `• Enquadramento: ${a.encoder?.filters.includes("pad=") ? "encaixe (vídeo inteiro, fundo transparente)" : "corte (preenche o quadro)"}`,
   ];
   if (pkg.audio) {

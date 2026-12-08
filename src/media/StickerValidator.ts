@@ -5,7 +5,13 @@ import { StickerError } from "../domain/types.ts";
  * WebP 512x512; animado ≤ 500 KB e ≤ 10 s no total, quadros de ≥ 8 ms; estático ≤ 100 KB.
  */
 export const STICKER_LIMITS = {
+  /** Padrão de STICKER_MAX_KB (guia de pacotes; bots costumam enviar até ~1 MB). */
   animatedMaxBytes: 500 * 1024,
+  /**
+   * Teto aceito para STICKER_MAX_KB: o wa-sticker-formatter relata que figurinhas
+   * ≥ 1,4 MB aparecem com botão de download e não tocam. Não é limite oficial.
+   */
+  animatedMaxBytesCeiling: 1300 * 1024,
   /** "Animation duration should be less than or equal to 10 seconds total." */
   animatedMaxDurationMs: 10_000,
   /** "Animated stickers must have frames with minimum duration of 8ms." */
@@ -107,7 +113,7 @@ export interface ValidationReport {
 }
 
 export class StickerValidator {
-  validateAnimation(buf: Buffer, expected?: { maxDurationMs?: number }): ValidationReport & { info?: WebpInfo } {
+  validateAnimation(buf: Buffer, expected?: { maxDurationMs?: number; maxBytes?: number }): ValidationReport & { info?: WebpInfo } {
     const errors: string[] = [];
     const warnings: string[] = [];
     let info: WebpInfo;
@@ -116,7 +122,7 @@ export class StickerValidator {
     } catch (e) {
       return { ok: false, errors: [(e as Error).message], warnings };
     }
-    const max = info.animated ? STICKER_LIMITS.animatedMaxBytes : STICKER_LIMITS.staticMaxBytes;
+    const max = info.animated ? (expected?.maxBytes ?? STICKER_LIMITS.animatedMaxBytes) : STICKER_LIMITS.staticMaxBytes;
     if (buf.length > max) errors.push(`WebP com ${buf.length} bytes excede ${max} bytes`);
     if (info.width !== STICKER_LIMITS.size || info.height !== STICKER_LIMITS.size) {
       errors.push(`Dimensão ${info.width}x${info.height}; esperado 512x512`);

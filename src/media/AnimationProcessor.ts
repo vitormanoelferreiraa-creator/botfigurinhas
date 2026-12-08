@@ -29,8 +29,9 @@ export const DEFAULT_RATE_POLICY: RatePolicy = {
 };
 
 /**
- * Política para movimento intenso: usada só quando, com a política normal,
- * caberiam menos de 6 s. Aceita fps e qualidade menores para manter a duração.
+ * Política para movimento intenso: usada quando a política normal não cabe na
+ * duração pedida. Aceita fps e qualidade menores para MANTER a duração; só se
+ * nem assim couber é que o trecho é encurtado (último recurso).
  */
 export const LONG_MOTION_RATE_POLICY: RatePolicy = {
   ...DEFAULT_RATE_POLICY,
@@ -63,7 +64,7 @@ export class AnimationTooLargeError extends StickerError {
 /**
  * Converte o trecho de vídeo para WebP animado 512x512 preenchendo o quadro
  * inteiro (corte central, como as figurinhas do WhatsApp), no formato aceito
- * pelo WhatsApp (≤ 500 KB, loop infinito).
+ * pelo WhatsApp (≤ STICKER_MAX_KB, padrão 500 KB; loop infinito).
  *
  * Responsabilidade: executar as codificações. QUAL fps/qualidade tentar é
  * decisão do EncodeRatePlanner; o enquadramento vem de stickerFrameFilter.
@@ -72,7 +73,8 @@ export class AnimationTooLargeError extends StickerError {
  */
 export class AnimationProcessor {
   private readonly policy: RatePolicy;
-  private readonly maxBytes: number;
+  /** Limite de tamanho do WebP (STICKER_MAX_KB). */
+  readonly maxBytes: number;
   private readonly log: Logger;
 
   /** Enquadramento usado (o QualityMeter precisa do mesmo). */
@@ -171,6 +173,7 @@ export class AnimationProcessor {
         attempts,
         totalMs,
         source,
+        maxBytes: this.maxBytes,
       },
     };
   }

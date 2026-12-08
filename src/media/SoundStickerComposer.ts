@@ -22,18 +22,14 @@ export interface ComposerDeps {
   maxSegmentSeconds?: number;
   /** Enquadramento (STICKER_FIT). Padrão: "encaixe". Ignorado se `animation` for passado. */
   fit?: StickerFit;
+  /** Tamanho máximo do WebP (STICKER_MAX_KB). Padrão: 500 KB. Ignorado se `animation` for passado. */
+  maxBytes?: number;
   /** Quando presente, mede SSIM/PSNR de cada figurinha (caro: use em auditoria). */
   qualityMeter?: QualityMeter;
 }
 
 /** Duração mínima ao encurtar o trecho para caber no limite de tamanho. */
 const MIN_SEGMENT_SECONDS = 1.5;
-/**
- * Duração mínima preferida com muito movimento: se na qualidade normal
- * caberia menos que isso, a figurinha sai com esta duração em qualidade/fps
- * menores (LONG_MOTION_RATE_POLICY) em vez de ficar mais curta.
- */
-const MIN_PREFERRED_SECONDS = 6;
 /** Cada nova tentativa encurta pelo menos isso (evita repetir quase o mesmo trecho). */
 const MAX_SHORTEN_FACTOR = 0.9;
 
@@ -53,7 +49,11 @@ export class SoundStickerComposer {
 
   constructor(deps: ComposerDeps = {}) {
     this.log = deps.logger ?? silentLogger;
-    this.animation = deps.animation ?? new AnimationProcessor({ logger: this.log, ...(deps.fit ? { fit: deps.fit } : {}) });
+    this.animation = deps.animation ?? new AnimationProcessor({
+      logger: this.log,
+      ...(deps.fit ? { fit: deps.fit } : {}),
+      ...(deps.maxBytes ? { maxBytes: deps.maxBytes } : {}),
+    });
     this.extractor = deps.extractor ?? new AudioExtractor();
     this.audio = deps.audio ?? new AudioProcessor();
     this.validator = deps.validator ?? new StickerValidator();
@@ -88,17 +88,21 @@ export class SoundStickerComposer {
         return { jobId, segment, animation, audio };
       } catch (e) {
         if (!(e instanceof AnimationTooLargeError)) throw e;
-        let shorter = this.fittingDuration(segment.durationSec, e.bytesPerSecondAtFloor, policy);
-        // Muito movimento: em vez de ficar abaixo de 6 s, mantém 6 s com qualidade/fps menores.
-        const preferred = Math.min(MIN_PREFERRED_SECONDS, requestedDurationSec);
-        if (policy === DEFAULT_RATE_POLICY && shorter < preferred) {
+        const maxKb = Math.round(this.animation.maxBytes / 1024);
+        // 1º recurso: muito movimento → mesma duração com fps/qualidade menores.
+        if (policy === DEFAULT_RATE_POLICY) {
           policy = LONG_MOTION_RATE_POLICY;
-          shorter = preferred;
+          this.log.info(`trecho não cabe em ${maxKb} KB na qualidade normal; mantendo a duração com fps/qualidade menores`, {
+            jobId, durationSec: segment.durationSec, bytesPerSecondAtFloor: Math.round(e.bytesPerSecondAtFloor),
+          });
+          continue;
         }
+        // Último recurso: encurtar, pelo custo medido no piso da política de movimento intenso.
+        const shorter = this.fittingDuration(segment.durationSec, e.bytesPerSecondAtFloor, policy);
         if (shorter >= MIN_SEGMENT_SECONDS) {
           // O pacote sai marcado (limitedBy) para logs e relatório de teste.
-          this.log.warn("trecho não cabe em 500 KB; ajustando duração", {
-            jobId, from: segment.durationSec, to: shorter, requestedDurationSec, longMotion: policy === LONG_MOTION_RATE_POLICY,
+          this.log.warn(`trecho não cabe em ${maxKb} KB nem com fps/qualidade mínimos; encurtando`, {
+            jobId, from: segment.durationSec, to: shorter, requestedDurationSec,
             bytesPerSecondAtFloor: Math.round(e.bytesPerSecondAtFloor),
           });
           segment = { ...segment, durationSec: shorter, ...(shorter < requestedDurationSec ? { limitedBy: { reason: "size" as const, requestedDurationSec } } : {}) };
@@ -113,7 +117,7 @@ export class SoundStickerComposer {
 
   /** Maior duração que cabe no limite, pelo custo medido por segundo no piso de qualidade. */
   private fittingDuration(current: number, bytesPerSecond: number, policy: RatePolicy): number {
-    const fit = (STICKER_LIMITS.animatedMaxBytes * policy.targetFill) / Math.max(1, bytesPerSecond);
+    const fit = (this.animation.maxBytes * policy.targetFill) / Math.max(1, bytesPerSecond);
     return Math.floor(Math.min(current * MAX_SHORTEN_FACTOR, fit) * 10) / 10;
   }
 
@@ -136,7 +140,7 @@ export class SoundStickerComposer {
 
   private async validate(webpPath: string, audio: AudioMetadata | null, seg: SegmentSelection): Promise<void> {
     const maxMs = Math.round(seg.durationSec * 1000);
-    const anim = this.validator.validateAnimation(await readFile(webpPath), { maxDurationMs: maxMs });
+    const anim = this.validator.validateAnimation(await readFile(webpPath), { maxDurationMs: maxMs, maxBytes: this.animation.maxBytes });
     const problems = [...anim.errors];
     if (audio) {
       const au = this.validator.validateAudio(await readFile(audio.path), { maxDurationMs: maxMs });

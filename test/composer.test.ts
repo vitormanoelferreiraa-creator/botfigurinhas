@@ -56,10 +56,11 @@ test("conteúdo incompressível (ruído puro): ainda devolve figurinha válida, 
   console.log(JSON.stringify({ durationSec: pkg.segment.durationSec, fps: pkg.animation.fps, quality: pkg.animation.quality }));
 });
 
-test("muito movimento: ainda gera a figurinha com pelo menos 6 s (qualidade/fps menores)", async () => {
+test("muito movimento: mantém os 10 s com fps/qualidade menores (encurtar é último recurso)", async () => {
   const src = await makeVideo(dir, "heavy10", { width: 720, height: 1280, seconds: 12, pattern: "heavy" });
   const pkg = await new SoundStickerComposer().compose("j2h", src, join(dir, "j2h"));
-  assert.ok(pkg.segment.durationSec >= 6, `${pkg.segment.durationSec} s`);
+  assert.equal(pkg.segment.durationSec, 10, `${pkg.segment.durationSec} s`);
+  assert.equal(pkg.segment.limitedBy, undefined);
   assert.ok(pkg.animation.sizeBytes <= 500 * 1024);
   assert.ok(pkg.animation.fps >= 6);
   assert.ok(pkg.audio);
