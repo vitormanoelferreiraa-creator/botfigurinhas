@@ -153,3 +153,29 @@ test("sem marcação: legenda ou duração diferente não pareia", async () => {
   await bot.handle({ ...hdShape, messageId: "b3", durationSec: 7 });
   assert.equal(stickers(api), 3);
 });
+
+test("cancelamento: o ffmpeg em andamento é encerrado na hora (MediaCancelledError)", async () => {
+  const { ffmpeg, MediaCancelledError } = await import("../src/media/ffmpeg.ts");
+  const ac = new AbortController();
+  const t0 = Date.now();
+  // 10 min de vídeo sintético: sem cancelamento levaria muito mais que 3 s.
+  const run = ffmpeg(["-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=600", "-f", "null", "-"], 60_000, ac.signal);
+  setTimeout(() => ac.abort(), 300);
+  await assert.rejects(run, (e: unknown) => e instanceof MediaCancelledError);
+  assert.ok(Date.now() - t0 < 3000, `demorou ${Date.now() - t0} ms`);
+  // Sinal já cancelado: nem inicia.
+  await assert.rejects(ffmpeg(["-version"], 5000, ac.signal), (e: unknown) => e instanceof MediaCancelledError);
+});
+
+test("cancelamento: AnimationProcessor para e não deixa arquivos temporários", async () => {
+  const { AnimationProcessor } = await import("../src/media/AnimationProcessor.ts");
+  const { MediaCancelledError } = await import("../src/media/ffmpeg.ts");
+  const { readdir } = await import("node:fs/promises");
+  const work = join(dir, "cancel");
+  await (await import("node:fs/promises")).mkdir(work, { recursive: true });
+  const ac = new AbortController();
+  ac.abort();
+  const seg = { startSec: 0, durationSec: 2, sourceDurationSec: 2, origin: "auto" as const };
+  await assert.rejects(new AnimationProcessor().process(clip, seg, join(work, "out.webp"), null, undefined, ac.signal), (e: unknown) => e instanceof MediaCancelledError);
+  assert.deepEqual(await readdir(work), []);
+});

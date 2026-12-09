@@ -1,6 +1,6 @@
 import { readFile, stat, rm, rename } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { ffmpeg } from "./ffmpeg.ts";
+import { ffmpeg, MediaCancelledError } from "./ffmpeg.ts";
 import { parseWebp, STICKER_LIMITS } from "./StickerValidator.ts";
 import { DEFAULT_STICKER_FIT, stickerFrameFilter, type StickerFit } from "./stickerFrame.ts";
 import { EncodeRatePlanner, type Attempt, type Measured, type RatePolicy } from "./EncodeRatePlanner.ts";
@@ -116,6 +116,7 @@ export class AnimationProcessor {
     outPath: string,
     source: { width: number; height: number; fps: number } | null = null,
     policy: RatePolicy = this.policy,
+    signal?: AbortSignal,
   ): Promise<AnimationMetadata> {
     const planner = new EncodeRatePlanner(policy);
     const t0 = Date.now();
@@ -138,7 +139,8 @@ export class AnimationProcessor {
         const a = step.attempt;
         const file = `${outPath}.${key(a)}.tmp`;
         const te = Date.now();
-        await ffmpeg(this.args(input, seg, a, file), 180_000);
+        if (signal?.aborted) throw new MediaCancelledError();
+        await ffmpeg(this.args(input, seg, a, file), 180_000, signal);
         const { size } = await stat(file);
         files.set(key(a), file);
         history.push({ ...a, sizeBytes: size });

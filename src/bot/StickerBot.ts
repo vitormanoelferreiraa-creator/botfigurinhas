@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import { StickerError, type ProcessingJob } from "../domain/types.ts";
 import type { SoundStickerComposer } from "../media/SoundStickerComposer.ts";
+import { MediaCancelledError } from "../media/ffmpeg.ts";
 import { parseSegmentCaption } from "../media/SegmentSelector.ts";
 import type { StickerDeliveryService } from "../delivery/StickerDeliveryService.ts";
 import { transition, type JobRepository } from "../storage/JobRepository.ts";
@@ -93,6 +94,8 @@ export class StickerBot {
   private readonly committed = new Set<string>();
   /** Últimos vídeos por (chat, autor, legenda, duração): pareia normal + HD sem a marcação do protocolo. */
   private readonly recentVideos = new Map<string, { messageId: string; pixels: number; at: number }>();
+  /** Codificação em andamento por mensagem: a versão HD cancela a da normal na hora. */
+  private readonly running = new Map<string, AbortController>();
 
   constructor(deps: StickerBotDeps) {
     this.d = deps;
@@ -218,6 +221,8 @@ export class StickerBot {
       return false;
     }
     addBounded(this.superseded, parentId);
+    // Libera a CPU para a HD: encerra o ffmpeg da versão normal, se estiver rodando.
+    this.running.get(parentId)?.abort();
     this.log.info("versão HD recebida: substitui o vídeo normal", { reason: "hd-replaces-normal", by, normalJobId: parent?.id });
     return true;
   }
@@ -243,6 +248,8 @@ export class StickerBot {
     const checkSuperseded = () => {
       if (this.superseded.has(e.messageId)) throw new SupersededByHd();
     };
+    const abort = new AbortController();
+    this.running.set(e.messageId, abort);
     const t0 = Date.now();
 
     try {
@@ -257,7 +264,7 @@ export class StickerBot {
       job.source.sizeBytes = media.data.length;
 
       await jobs.save(transition(job, "processing"));
-      const pkg = await composer.compose(job.id, sourcePath, dir, parseSegmentCaption(this.segmentText(e.caption)));
+      const pkg = await composer.compose(job.id, sourcePath, dir, parseSegmentCaption(this.segmentText(e.caption)), abort.signal);
       job.segment = pkg.segment;
       job.animation = pkg.animation;
       job.audio = pkg.audio;
@@ -289,7 +296,7 @@ export class StickerBot {
       }
       await react("✅");
     } catch (err) {
-      if (err instanceof SupersededByHd) {
+      if (err instanceof SupersededByHd || (err instanceof MediaCancelledError && this.superseded.has(e.messageId))) {
         // Não é erro: a versão HD do mesmo vídeo vai gerar a figurinha.
         await jobs.save(transition(job, "superseded", "hd"));
         log.info("vídeo normal cancelado: a versão HD vai gerar a figurinha", { reason: "hd-superseded" });
@@ -302,6 +309,7 @@ export class StickerBot {
       await react("❌");
       await api.sendText(chat, se?.userMessage ?? "Algo deu errado do meu lado ao criar sua figurinha. Tente de novo em instantes. 🙏").catch(() => {});
     } finally {
+      this.running.delete(e.messageId);
       // O vídeo original não precisa ficar guardado; animação e áudio ficam até a limpeza.
       await rm(sourcePath, { force: true });
     }

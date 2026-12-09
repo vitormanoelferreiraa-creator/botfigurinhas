@@ -61,7 +61,8 @@ export class SoundStickerComposer {
     this.qualityMeter = deps.qualityMeter;
   }
 
-  async compose(jobId: string, inputPath: string, workDir: string, request: SegmentRequest = {}): Promise<SoundStickerPackage> {
+  /** `signal`: cancela a codificação na hora (o ffmpeg em andamento é encerrado). */
+  async compose(jobId: string, inputPath: string, workDir: string, request: SegmentRequest = {}, signal?: AbortSignal): Promise<SoundStickerPackage> {
     await mkdir(workDir, { recursive: true });
     const info = await probe(inputPath);
     if (!info.video) {
@@ -80,11 +81,11 @@ export class SoundStickerComposer {
     for (;;) {
       try {
         const [animation, audio] = await Promise.all([
-          this.animation.process(inputPath, segment, webpPath, source, policy),
+          this.animation.process(inputPath, segment, webpPath, source, policy, signal),
           info.audio ? this.processAudio(segment, inputPath, wavPath, oggPath) : Promise.resolve(null),
         ]);
         await this.validate(animation.path, audio, segment);
-        if (this.qualityMeter) animation.metrics = await this.measure(jobId, inputPath, segment, animation.path, animation.fps, source.fps, workDir);
+        if (this.qualityMeter && !signal?.aborted) animation.metrics = await this.measure(jobId, inputPath, segment, animation.path, animation.fps, source.fps, workDir);
         return { jobId, segment, animation, audio };
       } catch (e) {
         if (!(e instanceof AnimationTooLargeError)) throw e;

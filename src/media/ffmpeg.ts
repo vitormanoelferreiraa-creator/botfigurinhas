@@ -11,10 +11,24 @@ export interface RunResult {
   stderr: string;
 }
 
-/** Executa um binário sem shell (sem risco de injeção) com timeout. */
-export function runBinary(bin: string, args: string[], timeoutMs = 120_000): Promise<RunResult> {
+/** Processamento interrompido de propósito (ex.: chegou a versão HD do mesmo vídeo). Não é falha. */
+export class MediaCancelledError extends StickerError {
+  constructor() {
+    super("CANCELLED", "processamento cancelado");
+  }
+}
+
+/** Executa um binário sem shell (sem risco de injeção) com timeout; `signal` mata o processo na hora. */
+export function runBinary(bin: string, args: string[], timeoutMs = 120_000, signal?: AbortSignal): Promise<RunResult> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new MediaCancelledError());
     const child = spawn(bin, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const onAbort = () => {
+      child.kill("SIGKILL");
+      clearTimeout(timer);
+      reject(new MediaCancelledError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d));
@@ -28,18 +42,20 @@ export function runBinary(bin: string, args: string[], timeoutMs = 120_000): Pro
     }, timeoutMs);
     child.on("error", (e) => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       reject(e);
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       if (code === 0) resolve({ stdout, stderr });
       else reject(new Error(`${bin} saiu com código ${code}: ${stderr.trim().split(/\r?\n/).slice(-4).join(" | ")}`));
     });
   });
 }
 
-export function ffmpeg(args: string[], timeoutMs?: number): Promise<RunResult> {
-  return runBinary(FFMPEG_PATH, ["-hide_banner", "-nostdin", "-y", ...args], timeoutMs);
+export function ffmpeg(args: string[], timeoutMs?: number, signal?: AbortSignal): Promise<RunResult> {
+  return runBinary(FFMPEG_PATH, ["-hide_banner", "-nostdin", "-y", ...args], timeoutMs, signal);
 }
 
 export interface ProbeResult {
