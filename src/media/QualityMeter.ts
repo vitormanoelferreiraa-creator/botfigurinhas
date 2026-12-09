@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { readFile, writeFile, rm } from "node:fs/promises";
 import { ffmpeg } from "./ffmpeg.ts";
-import { stickerFrameFilter, type StickerFit } from "./stickerFrame.ts";
+import { stickerFrameFilter, type FrameDecoration, type StickerFit } from "./stickerFrame.ts";
 import { STICKER_LIMITS } from "./StickerValidator.ts";
 import type { QualityMetrics, SegmentSelection } from "../domain/types.ts";
 
@@ -34,7 +34,7 @@ const TEMPORAL_REF_MAX_FPS = 30;
  * composer só o usa quando habilitado.
  */
 export class QualityMeter {
-  async measure(input: string, seg: SegmentSelection, webpPath: string, opts: { fps: number; sourceFps: number; workDir: string; fit?: StickerFit }): Promise<QualityMetrics> {
+  async measure(input: string, seg: SegmentSelection, webpPath: string, opts: { fps: number; sourceFps: number; workDir: string; fit?: StickerFit; deco?: FrameDecoration }): Promise<QualityMetrics> {
     const t0 = Date.now();
     const S = STICKER_LIMITS.size;
     const dec = join(opts.workDir, "qm.dec.raw");
@@ -44,7 +44,7 @@ export class QualityMeter {
     try {
       const { data } = await sharp()(await readFile(webpPath), { pages: -1 }).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
       await writeFile(dec, data);
-      const frame = stickerFrameFilter(opts.fit);
+      const frame = stickerFrameFilter(opts.fit, opts.deco);
       const cut = ["-ss", String(seg.startSec), "-t", String(seg.durationSec), "-i", input, "-map", "0:v:0", "-an", "-sn", "-dn"];
       await ffmpeg([...cut, "-vf", `fps=${opts.fps},${frame}`, "-f", "rawvideo", ref], 180_000);
       await ffmpeg([...cut, "-vf", `fps=${refFps},${frame}`, "-f", "rawvideo", refT], 180_000);

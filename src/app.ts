@@ -17,6 +17,8 @@ export function buildCore(cfg: AppConfig, logger: Logger) {
     maxSegmentSeconds: cfg.maxSegmentSeconds,
     fit: cfg.stickerFit,
     maxBytes: cfg.stickerMaxBytes,
+    deco: { marginPx: cfg.stickerMarginPx, strokePx: cfg.stickerStrokePx },
+    minFps: cfg.stickerMinFps,
     ...(cfg.qualityMetrics ? { qualityMeter: new QualityMeter() } : {}),
   });
   return { jobs, composer };

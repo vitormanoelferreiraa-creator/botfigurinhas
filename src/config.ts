@@ -38,6 +38,12 @@ export interface AppConfig {
   stickerFit: StickerFit;
   /** STICKER_MAX_KB: tamanho máximo da figurinha animada (padrão 500, teto 1300). */
   stickerMaxBytes: number;
+  /** STICKER_MARGIN_PX: margem transparente (guia: 16). Padrão 0 = sem margem. */
+  stickerMarginPx: number;
+  /** STICKER_STROKE_PX: contorno branco (guia: 8). Padrão 0 = sem contorno. */
+  stickerStrokePx: number;
+  /** STICKER_MIN_FPS: fps mínimo (guia não oficial: 8). Padrão 6 = comportamento atual. */
+  stickerMinFps: number;
   linkAudioToSticker: boolean;
   whatsapp: WhatsAppConfig;
 }
@@ -71,6 +77,9 @@ export function loadConfig(): AppConfig {
     qualityMetrics: bool("STICKER_QUALITY_METRICS", false),
     stickerFit: parseStickerFit(process.env.STICKER_FIT),
     stickerMaxBytes: stickerMaxBytes(),
+    stickerMarginPx: intInRange("STICKER_MARGIN_PX", 0, 0, 64),
+    stickerStrokePx: intInRange("STICKER_STROKE_PX", 0, 0, 16),
+    stickerMinFps: intInRange("STICKER_MIN_FPS", 6, 6, 15),
     linkAudioToSticker: bool("LINK_AUDIO_TO_STICKER", true),
     whatsapp: {
       accessToken: process.env.WHATSAPP_ACCESS_TOKEN ?? "",
@@ -80,6 +89,12 @@ export function loadConfig(): AppConfig {
       apiVersion: process.env.WHATSAPP_API_VERSION ?? "v23.0",
     },
   };
+}
+
+function intInRange(name: string, fallback: number, min: number, max: number): number {
+  const v = num(name, fallback);
+  if (!Number.isInteger(v) || v < min || v > max) throw new Error(`${name} deve ser um inteiro entre ${min} e ${max}`);
+  return v;
 }
 
 function stickerMaxBytes(): number {

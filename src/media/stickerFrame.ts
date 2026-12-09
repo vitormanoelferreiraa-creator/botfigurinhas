@@ -25,8 +25,33 @@ export function parseStickerFit(v: string | undefined): StickerFit {
  * (codificação) e pelo QualityMeter (referência), para que a comparação use
  * exatamente o mesmo enquadramento e escala.
  */
-export function stickerFrameFilter(fit: StickerFit = DEFAULT_STICKER_FIT): string {
+/**
+ * Acabamento opcional do guia do WhatsApp (desligado por padrão):
+ *  - marginPx: margem transparente em volta (guia: 16 px);
+ *  - strokePx: contorno branco em volta do vídeo (guia: 8 px, recomendação).
+ */
+export interface FrameDecoration {
+  marginPx?: number;
+  strokePx?: number;
+}
+
+export function stickerFrameFilter(fit: StickerFit = DEFAULT_STICKER_FIT, deco: FrameDecoration = {}): string {
   const s = STICKER_LIMITS.size;
+  const m = Math.max(0, Math.round(deco.marginPx ?? 0));
+  const st = Math.max(0, Math.round(deco.strokePx ?? 0));
+  if (m > 0 || st > 0) {
+    // O vídeo ocupa o miolo; o contorno branco envolve o vídeo; a margem fica transparente.
+    const inner = s - 2 * m - 2 * st;
+    const fitPart = fit === "corte"
+      ? [`scale=${inner}:${inner}:force_original_aspect_ratio=increase:flags=lanczos`, `crop=${inner}:${inner}`]
+      : [`scale=${inner}:${inner}:force_original_aspect_ratio=decrease:flags=lanczos`];
+    return [
+      ...fitPart,
+      "format=rgba",
+      ...(st > 0 ? [`pad=iw+${2 * st}:ih+${2 * st}:${st}:${st}:color=white`] : []),
+      `pad=${s}:${s}:(ow-iw)/2:(oh-ih)/2:color=black@0`,
+    ].join(",");
+  }
   // RGBA de propósito: o libwebp converte para YUV com a matriz que o
   // decodificador espera (BT.601). Entregar yuv420p direto (vídeo BT.709)
   // custou ~11 dB de PSNR nas medições, sem ganho de tamanho.

@@ -2,9 +2,10 @@ import { join } from "node:path";
 import { mkdir, rm } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
 import { probe } from "./ffmpeg.ts";
-import { AnimationProcessor, AnimationTooLargeError, DEFAULT_RATE_POLICY, LONG_MOTION_RATE_POLICY } from "./AnimationProcessor.ts";
+import { AnimationProcessor, AnimationTooLargeError, DEFAULT_RATE_POLICY, LONG_MOTION_RATE_POLICY, withMinFps } from "./AnimationProcessor.ts";
+import { leadingBlackSec } from "./firstFrame.ts";
 import type { RatePolicy } from "./EncodeRatePlanner.ts";
-import type { StickerFit } from "./stickerFrame.ts";
+import type { FrameDecoration, StickerFit } from "./stickerFrame.ts";
 import type { QualityMeter } from "./QualityMeter.ts";
 import { AudioExtractor } from "./AudioExtractor.ts";
 import { AudioProcessor } from "./AudioProcessor.ts";
@@ -24,12 +25,18 @@ export interface ComposerDeps {
   fit?: StickerFit;
   /** Tamanho máximo do WebP (STICKER_MAX_KB). Padrão: 500 KB. Ignorado se `animation` for passado. */
   maxBytes?: number;
+  /** Margem/contorno do guia (STICKER_MARGIN_PX / STICKER_STROKE_PX). Padrão: nenhum. Ignorado se `animation` for passado. */
+  deco?: FrameDecoration;
+  /** Fps mínimo (STICKER_MIN_FPS). Padrão: o da política (6 em movimento intenso). */
+  minFps?: number;
   /** Quando presente, mede SSIM/PSNR de cada figurinha (caro: use em auditoria). */
   qualityMeter?: QualityMeter;
 }
 
 /** Duração mínima ao encurtar o trecho para caber no limite de tamanho. */
 const MIN_SEGMENT_SECONDS = 1.5;
+/** Pula no máximo isso de tela preta no início (mais que isso é conteúdo escuro de propósito). */
+const MAX_LEADING_BLACK_SEC = 3;
 /** Cada nova tentativa encurta pelo menos isso (evita repetir quase o mesmo trecho). */
 const MAX_SHORTEN_FACTOR = 0.9;
 
@@ -46,6 +53,8 @@ export class SoundStickerComposer {
   private readonly log: Logger;
   private readonly maxSegmentSeconds: number;
   private readonly qualityMeter: QualityMeter | undefined;
+  private readonly defaultPolicy: RatePolicy;
+  private readonly longMotionPolicy: RatePolicy;
 
   constructor(deps: ComposerDeps = {}) {
     this.log = deps.logger ?? silentLogger;
@@ -53,7 +62,10 @@ export class SoundStickerComposer {
       logger: this.log,
       ...(deps.fit ? { fit: deps.fit } : {}),
       ...(deps.maxBytes ? { maxBytes: deps.maxBytes } : {}),
+      ...(deps.deco ? { deco: deps.deco } : {}),
     });
+    this.defaultPolicy = deps.minFps ? withMinFps(DEFAULT_RATE_POLICY, deps.minFps) : DEFAULT_RATE_POLICY;
+    this.longMotionPolicy = deps.minFps ? withMinFps(LONG_MOTION_RATE_POLICY, deps.minFps) : LONG_MOTION_RATE_POLICY;
     this.extractor = deps.extractor ?? new AudioExtractor();
     this.audio = deps.audio ?? new AudioProcessor();
     this.validator = deps.validator ?? new StickerValidator();
@@ -69,6 +81,17 @@ export class SoundStickerComposer {
       throw new StickerError("NO_VIDEO_STREAM", "Arquivo sem trilha de vídeo", "Esse arquivo não tem vídeo. Envie um vídeo ou GIF. 🎬");
     }
     let segment = selectSegment(info.durationSec, this.maxSegmentSeconds, request);
+    // Primeiro quadro = imagem completa (guia do WhatsApp): pula tela preta do início.
+    // Só no trecho automático; o trecho pedido pelo usuário é respeitado.
+    if (segment.origin === "auto" && segment.startSec === 0) {
+      const black = await leadingBlackSec(inputPath, MAX_LEADING_BLACK_SEC + 1, signal);
+      const left = segment.sourceDurationSec - black;
+      if (black > 0.05 && black <= MAX_LEADING_BLACK_SEC && left >= MIN_SEGMENT_SECONDS) {
+        const start = Math.round(black * 1000) / 1000;
+        segment = { ...segment, startSec: start, durationSec: Math.round(Math.min(segment.durationSec, left) * 1000) / 1000 };
+        this.log.info("início preto pulado (primeiro quadro = imagem completa)", { jobId, skippedSec: start });
+      }
+    }
     this.log.info("segmento selecionado", { jobId, segment, hasAudio: !!info.audio });
 
     const webpPath = join(workDir, "sticker.webp");
@@ -77,7 +100,7 @@ export class SoundStickerComposer {
 
     const source = { width: info.video.width, height: info.video.height, fps: info.video.fps };
     const requestedDurationSec = segment.durationSec;
-    let policy: RatePolicy = DEFAULT_RATE_POLICY;
+    let policy: RatePolicy = this.defaultPolicy;
     for (;;) {
       try {
         const [animation, audio] = await Promise.all([
@@ -91,8 +114,8 @@ export class SoundStickerComposer {
         if (!(e instanceof AnimationTooLargeError)) throw e;
         const maxKb = Math.round(this.animation.maxBytes / 1024);
         // 1º recurso: muito movimento → mesma duração com fps/qualidade menores.
-        if (policy === DEFAULT_RATE_POLICY) {
-          policy = LONG_MOTION_RATE_POLICY;
+        if (policy === this.defaultPolicy) {
+          policy = this.longMotionPolicy;
           this.log.info(`trecho não cabe em ${maxKb} KB na qualidade normal; mantendo a duração com fps/qualidade menores`, {
             jobId, durationSec: segment.durationSec, bytesPerSecondAtFloor: Math.round(e.bytesPerSecondAtFloor),
           });
@@ -125,7 +148,7 @@ export class SoundStickerComposer {
   /** Métrica é auditoria: falhar ao medir não pode derrubar a figurinha. */
   private async measure(jobId: string, input: string, seg: SegmentSelection, webp: string, fps: number, sourceFps: number, workDir: string) {
     try {
-      const m = await this.qualityMeter!.measure(input, seg, webp, { fps, sourceFps, workDir, fit: this.animation.fit });
+      const m = await this.qualityMeter!.measure(input, seg, webp, { fps, sourceFps, workDir, fit: this.animation.fit, deco: this.animation.deco });
       this.log.info("qualidade medida", { jobId, ...m });
       return m;
     } catch (e) {

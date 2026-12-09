@@ -2,7 +2,7 @@ import { readFile, stat, rm, rename } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { ffmpeg, MediaCancelledError } from "./ffmpeg.ts";
 import { parseWebp, STICKER_LIMITS } from "./StickerValidator.ts";
-import { DEFAULT_STICKER_FIT, stickerFrameFilter, type StickerFit } from "./stickerFrame.ts";
+import { DEFAULT_STICKER_FIT, stickerFrameFilter, type FrameDecoration, type StickerFit } from "./stickerFrame.ts";
 import { EncodeRatePlanner, type Attempt, type Measured, type RatePolicy } from "./EncodeRatePlanner.ts";
 import { StickerError, type AnimationMetadata, type EncodeAttemptRecord, type SegmentSelection } from "../domain/types.ts";
 import { silentLogger, type Logger } from "../util/logger.ts";
@@ -40,6 +40,17 @@ export const LONG_MOTION_RATE_POLICY: RatePolicy = {
   qualityStart: 10,
   qualityFloor: 0,
 };
+
+/**
+ * Aplica um fps mínimo (STICKER_MIN_FPS) a uma política: remove os candidatos
+ * abaixo dele. Sem candidato restante, usa o próprio mínimo.
+ */
+export function withMinFps(p: RatePolicy, minFps: number): RatePolicy {
+  const fps = p.fpsCandidates.filter((f) => f >= minFps);
+  if (fps.length === p.fpsCandidates.length) return p;
+  const candidates = fps.length ? fps : [minFps];
+  return { ...p, fpsCandidates: candidates, startFps: candidates.includes(p.startFps) ? p.startFps : candidates[candidates.length - 1]! };
+}
 
 /** libwebp: nível 4 é ~20x mais rápido que o 6 para ~3% de diferença de tamanho. */
 const COMPRESSION_LEVEL = 4;
@@ -79,16 +90,19 @@ export class AnimationProcessor {
 
   /** Enquadramento usado (o QualityMeter precisa do mesmo). */
   readonly fit: StickerFit;
+  /** Margem/contorno opcionais (STICKER_MARGIN_PX / STICKER_STROKE_PX). */
+  readonly deco: FrameDecoration;
 
-  constructor(opts: { policy?: RatePolicy; maxBytes?: number; logger?: Logger; fit?: StickerFit } = {}) {
+  constructor(opts: { policy?: RatePolicy; maxBytes?: number; logger?: Logger; fit?: StickerFit; deco?: FrameDecoration } = {}) {
     this.policy = opts.policy ?? DEFAULT_RATE_POLICY;
     this.fit = opts.fit ?? DEFAULT_STICKER_FIT;
+    this.deco = opts.deco ?? {};
     this.maxBytes = opts.maxBytes ?? STICKER_LIMITS.animatedMaxBytes;
     this.log = opts.logger ?? silentLogger;
   }
 
-  static filters(fps: number, fit: StickerFit = DEFAULT_STICKER_FIT): string {
-    return `fps=${fps},${stickerFrameFilter(fit)}`;
+  static filters(fps: number, fit: StickerFit = DEFAULT_STICKER_FIT, deco: FrameDecoration = {}): string {
+    return `fps=${fps},${stickerFrameFilter(fit, deco)}`;
   }
 
   private args(input: string, seg: SegmentSelection, a: Attempt, out: string): string[] {
@@ -99,7 +113,7 @@ export class AnimationProcessor {
       "-i", input,
       "-map", "0:v:0",
       "-an", "-sn", "-dn",
-      "-vf", AnimationProcessor.filters(a.fps, this.fit),
+      "-vf", AnimationProcessor.filters(a.fps, this.fit, this.deco),
       "-c:v", "libwebp_anim",
       "-lossless", "0",
       "-quality", String(a.quality),
@@ -169,7 +183,7 @@ export class AnimationProcessor {
       sha256: createHash("sha256").update(buf).digest("hex"),
       encoder: {
         codec: "libwebp_anim",
-        filters: AnimationProcessor.filters(best.fps, this.fit),
+        filters: AnimationProcessor.filters(best.fps, this.fit, this.deco),
         compressionLevel: COMPRESSION_LEVEL,
         preset: PRESET,
         attempts,
