@@ -15,6 +15,11 @@ export type InboundEvent =
       mimeType: string;
       caption?: string;
       fileSize?: number;
+      /**
+       * Versão HD de um vídeo já enviado em qualidade normal (o WhatsApp manda
+       * as duas: HD_VIDEO_DUAL_UPLOAD). Id da mensagem normal (a visível no chat).
+       */
+      hdOf?: string;
     }
   | { kind: "text"; from: string; chatId?: string; messageId: string; body: string }
   | { kind: "other"; from: string; chatId?: string; messageId: string; type: string }

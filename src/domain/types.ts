@@ -9,7 +9,9 @@ export type JobStatus =
   | "processing"
   | "delivering"
   | "delivered"
-  | "failed";
+  | "failed"
+  /** Cancelado antes do envio: chegou a versão HD do mesmo vídeo. */
+  | "superseded";
 
 /** Trecho sincronizado usado tanto pela animação quanto pelo áudio (mesmo início e duração). */
 export interface SegmentSelection {

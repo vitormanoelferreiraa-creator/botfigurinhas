@@ -71,6 +71,15 @@ export interface StickerBotDeps {
   testChats?: { has(chatId: string): boolean };
 }
 
+/** O vídeo normal foi trocado pela versão HD antes do envio (não é erro). */
+class SupersededByHd extends Error {}
+
+/** Guarda só os ids mais recentes (Set itera em ordem de inserção). */
+function addBounded(set: Set<string>, id: string, max = 1000): void {
+  set.add(id);
+  if (set.size > max) set.delete(set.values().next().value!);
+}
+
 export class StickerBot {
   private readonly d: StickerBotDeps;
   private readonly log: Logger;
@@ -78,6 +87,10 @@ export class StickerBot {
   private readonly seen = new Map<string, number>();
   /** Conversas que já receberam a explicação do modo alternativo. */
   private readonly explained = new Set<string>();
+  /** Vídeos normais trocados pela versão HD (id da mensagem normal): não são enviados. */
+  private readonly superseded = new Set<string>();
+  /** Vídeos cujo envio já começou: uma versão HD que chegue depois é ignorada. */
+  private readonly committed = new Set<string>();
 
   constructor(deps: StickerBotDeps) {
     this.d = deps;
@@ -136,6 +149,13 @@ export class StickerBot {
         this.log.info("mensagem ignorada: pedido já processado", { kind: event.kind, reason: "duplicate-job", jobId: previous.id, status: previous.status });
         return;
       }
+      // Vídeo enviado em HD: o WhatsApp manda a versão normal e a HD. Vale a HD.
+      if (event.hdOf) {
+        if (!(await this.acceptHd(event, event.hdOf))) return;
+      } else if (this.superseded.has(event.messageId)) {
+        this.log.info("vídeo normal ignorado: a versão HD dele já chegou", { reason: "hd-superseded" });
+        return;
+      }
     }
     void this.d.api.markRead(event.messageId).catch(() => {});
 
@@ -150,8 +170,27 @@ export class StickerBot {
       await this.d.api.sendText(chat, MESSAGES.onlyVideo);
       return;
     }
-    if (this.limiter.pending > 0) await this.d.api.sendText(chat, MESSAGES.busy, { replyTo: event.messageId }).catch(() => {});
+    if (this.limiter.pending > 0) await this.d.api.sendText(chat, MESSAGES.busy, { replyTo: event.hdOf ?? event.messageId }).catch(() => {});
     return this.limiter.run(() => this.processVideo(event));
+  }
+
+  /**
+   * Versão HD de `parentId`: substitui a normal se o envio dela ainda não
+   * começou. Se já começou (ou terminou), a HD é ignorada para não duplicar.
+   */
+  private async acceptHd(event: Extract<InboundEvent, { kind: "video" }>, parentId: string): Promise<boolean> {
+    if (event.fileSize !== undefined && event.fileSize > MAX_INBOUND_BYTES) {
+      this.log.info("versão HD ignorada: acima do limite de download; vale a normal", { reason: "hd-too-large", fileSize: event.fileSize });
+      return false;
+    }
+    const parent = this.committed.has(parentId) ? undefined : await this.d.jobs.findByInboundMessageId(parentId).catch(() => undefined);
+    if (this.committed.has(parentId) || parent?.status === "delivering" || parent?.status === "delivered") {
+      this.log.info("versão HD ignorada: a figurinha do vídeo normal já foi enviada", { reason: "hd-after-delivery" });
+      return false;
+    }
+    addBounded(this.superseded, parentId);
+    this.log.info("versão HD recebida: substitui o vídeo normal", { reason: "hd-replaces-normal", normalJobId: parent?.id });
+    return true;
   }
 
   private async processVideo(e: Extract<InboundEvent, { kind: "video" }>): Promise<ProcessingJob> {
@@ -169,11 +208,18 @@ export class StickerBot {
     const log = this.log.child({ jobId: job.id });
     const dir = jobs.workDir(job.id);
     const sourcePath = join(dir, "source.bin");
-    const react = (emoji: string) => api.sendReaction(chat, e.messageId, emoji).catch(() => {});
+    // A cópia HD não aparece sozinha no chat: reage/responde na mensagem normal.
+    const target = e.hdOf ?? e.messageId;
+    const react = (emoji: string) => api.sendReaction(chat, target, emoji).catch(() => {});
+    const checkSuperseded = () => {
+      if (this.superseded.has(e.messageId)) throw new SupersededByHd();
+    };
     const t0 = Date.now();
 
     try {
+      checkSuperseded();
       await react("⏳");
+      checkSuperseded();
       await jobs.save(transition(job, "downloading"));
       const media = await api.downloadMedia(e.mediaId, MAX_INBOUND_BYTES);
       await mkdir(dir, { recursive: true });
@@ -187,8 +233,11 @@ export class StickerBot {
       job.animation = pkg.animation;
       job.audio = pkg.audio;
 
+      // Última chance de trocar pela HD; daqui em diante o envio é definitivo.
+      checkSuperseded();
+      addBounded(this.committed, e.messageId);
       await jobs.save(transition(job, "delivering"));
-      const result = await delivery.deliver(pkg, chat, { replyTo: e.messageId });
+      const result = await delivery.deliver(pkg, chat, { replyTo: target });
       job.delivery = result;
       await jobs.save(transition(job, "delivered", result.mode));
       const a = pkg.animation;
@@ -207,10 +256,16 @@ export class StickerBot {
         await api.sendText(chat, MESSAGES.fallbackExplainer);
       }
       if (this.d.testChats?.has(chat)) {
-        await api.sendText(chat, formatJobReport(pkg, Date.now() - t0), { replyTo: e.messageId }).catch(() => {});
+        await api.sendText(chat, formatJobReport(pkg, Date.now() - t0), { replyTo: target }).catch(() => {});
       }
       await react("✅");
     } catch (err) {
+      if (err instanceof SupersededByHd) {
+        // Não é erro: a versão HD do mesmo vídeo vai gerar a figurinha.
+        await jobs.save(transition(job, "superseded", "hd"));
+        log.info("vídeo normal cancelado: a versão HD vai gerar a figurinha", { reason: "hd-superseded" });
+        return job;
+      }
       const se = err instanceof StickerError ? err : undefined;
       job.error = { code: se?.code ?? "INTERNAL", message: (err as Error).message };
       await jobs.save(transition(job, "failed", job.error.code));

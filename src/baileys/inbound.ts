@@ -34,6 +34,25 @@ export type RejectReason =
 
 export type InboundResult = { ok: true; event: MessageEvent } | { ok: false; reason: RejectReason };
 
+/** proto.MessageAssociation.AssociationType: HD_VIDEO_DUAL_UPLOAD (5) e HEVC_VIDEO_DUAL_UPLOAD (19). */
+const HD_VIDEO_ASSOCIATIONS = new Set([5, 19]);
+
+/**
+ * Id da mensagem normal quando `msg` é a cópia HD dela. Ao enviar vídeo em HD,
+ * o WhatsApp manda a versão normal e depois a HD como `associatedChildMessage`
+ * apontando para a normal (`messageAssociation.parentMessageKey`).
+ */
+export function hdParentId(msg: WAMessage): string | undefined {
+  const child = msg.message?.associatedChildMessage?.message;
+  if (!child) return undefined;
+  for (const assoc of [child.messageContextInfo?.messageAssociation, msg.message?.messageContextInfo?.messageAssociation]) {
+    const type = assoc?.associationType;
+    const parent = assoc?.parentMessageKey?.id;
+    if (typeof type === "number" && HD_VIDEO_ASSOCIATIONS.has(type) && parent) return parent;
+  }
+  return undefined;
+}
+
 /** Mensagens de protocolo/sistema que nunca devem virar evento. */
 const SYSTEM_TYPES = new Set(["protocolMessage", "senderKeyDistributionMessage", "reactionMessage", "messageContextInfo", "pollUpdateMessage"]);
 
@@ -104,9 +123,13 @@ export function toInboundEvent(msg: WAMessage, upsertType: string, filter: Inbou
 
   const video = content.videoMessage;
   if (video) {
+    const hdOf = hdParentId(msg);
     return {
       ok: true,
-      event: { kind: "video", ...base, mediaId: messageId, mimeType: video.mimetype ?? "video/mp4", caption: video.caption ?? undefined, fileSize: toNumber(video.fileLength) },
+      event: {
+        kind: "video", ...base, mediaId: messageId, mimeType: video.mimetype ?? "video/mp4", caption: video.caption ?? undefined, fileSize: toNumber(video.fileLength),
+        ...(hdOf ? { hdOf } : {}),
+      },
     };
   }
   const doc = content.documentMessage;
