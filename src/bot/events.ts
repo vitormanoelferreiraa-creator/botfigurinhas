@@ -20,6 +20,10 @@ export type InboundEvent =
        * as duas: HD_VIDEO_DUAL_UPLOAD). Id da mensagem normal (a visível no chat).
        */
       hdOf?: string;
+      /** Duração e resolução declaradas (para parear normal + HD sem a marcação do protocolo). */
+      durationSec?: number;
+      width?: number;
+      height?: number;
     }
   | { kind: "text"; from: string; chatId?: string; messageId: string; body: string }
   | { kind: "other"; from: string; chatId?: string; messageId: string; type: string }

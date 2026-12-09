@@ -43,9 +43,10 @@ const HD_VIDEO_ASSOCIATIONS = new Set([5, 19]);
  * apontando para a normal (`messageAssociation.parentMessageKey`).
  */
 export function hdParentId(msg: WAMessage): string | undefined {
+  // A marcação pode vir dentro do envelope associatedChildMessage ou direto
+  // na mensagem (visto no chat próprio): procura nos dois lugares.
   const child = msg.message?.associatedChildMessage?.message;
-  if (!child) return undefined;
-  for (const assoc of [child.messageContextInfo?.messageAssociation, msg.message?.messageContextInfo?.messageAssociation]) {
+  for (const assoc of [child?.messageContextInfo?.messageAssociation, msg.message?.messageContextInfo?.messageAssociation]) {
     const type = assoc?.associationType;
     const parent = assoc?.parentMessageKey?.id;
     if (typeof type === "number" && HD_VIDEO_ASSOCIATIONS.has(type) && parent) return parent;
@@ -129,6 +130,8 @@ export function toInboundEvent(msg: WAMessage, upsertType: string, filter: Inbou
       event: {
         kind: "video", ...base, mediaId: messageId, mimeType: video.mimetype ?? "video/mp4", caption: video.caption ?? undefined, fileSize: toNumber(video.fileLength),
         ...(hdOf ? { hdOf } : {}),
+        ...(video.seconds ? { durationSec: video.seconds } : {}),
+        ...(video.width && video.height ? { width: video.width, height: video.height } : {}),
       },
     };
   }

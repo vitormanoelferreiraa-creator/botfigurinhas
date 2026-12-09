@@ -56,7 +56,11 @@ export function createUpsertHandler(deps: UpsertDeps) {
         continue;
       }
       const selfTest = !!deps.filter.selfChat?.isSelfChat(r.event.chatId ?? "");
-      deps.logger.info(selfTest ? "mensagem de teste (chat próprio) recebida" : "mensagem do grupo recebida", { kind: r.event.kind, fromMe: !!msg.key.fromMe, ...timing });
+      // Só nomes de campos e resolução (nunca conteúdo): diagnóstico do envio em HD.
+      const shape = r.event.kind === "video" ? { hdOf: !!r.event.hdOf, res: r.event.width ? `${r.event.width}x${r.event.height}` : undefined, seconds: r.event.durationSec } : {};
+      deps.logger.info(selfTest ? "mensagem de teste (chat próprio) recebida" : "mensagem do grupo recebida", {
+        kind: r.event.kind, fromMe: !!msg.key.fromMe, ...timing, types: msg.message ? Object.keys(msg.message) : [], ...shape,
+      });
       deps.chat.remember(msg);
       jobs.push(
         deps.bot.handle(r.event).catch((e) => deps.logger.error("falha ao tratar mensagem", { kind: r.event.kind, ...errorFields(e) })),

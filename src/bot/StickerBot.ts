@@ -91,6 +91,8 @@ export class StickerBot {
   private readonly superseded = new Set<string>();
   /** Vídeos cujo envio já começou: uma versão HD que chegue depois é ignorada. */
   private readonly committed = new Set<string>();
+  /** Últimos vídeos por (chat, autor, legenda, duração): pareia normal + HD sem a marcação do protocolo. */
+  private readonly recentVideos = new Map<string, { messageId: string; pixels: number; at: number }>();
 
   constructor(deps: StickerBotDeps) {
     this.d = deps;
@@ -150,8 +152,16 @@ export class StickerBot {
         return;
       }
       // Vídeo enviado em HD: o WhatsApp manda a versão normal e a HD. Vale a HD.
-      if (event.hdOf) {
-        if (!(await this.acceptHd(event, event.hdOf))) return;
+      const pair = event.hdOf ? {} : this.pairByShape(event);
+      if (pair.lowerThan) {
+        this.superseded.add(event.messageId);
+        this.log.info("vídeo normal ignorado: a versão HD dele já chegou", { reason: "hd-superseded", by: "shape" });
+        return;
+      }
+      const hdOf = event.hdOf ?? pair.hdOf;
+      if (hdOf) {
+        if (!(await this.acceptHd(event, hdOf, event.hdOf ? "protocol" : "shape"))) return;
+        event = { ...event, hdOf };
       } else if (this.superseded.has(event.messageId)) {
         this.log.info("vídeo normal ignorado: a versão HD dele já chegou", { reason: "hd-superseded" });
         return;
@@ -178,7 +188,26 @@ export class StickerBot {
    * Versão HD de `parentId`: substitui a normal se o envio dela ainda não
    * começou. Se já começou (ou terminou), a HD é ignorada para não duplicar.
    */
-  private async acceptHd(event: Extract<InboundEvent, { kind: "video" }>, parentId: string): Promise<boolean> {
+  /**
+   * Pareia normal + HD quando o protocolo não marca a cópia HD: mesma conversa,
+   * autor, legenda e duração, resolução DIFERENTE, até 60 s de distância.
+   * A maior resolução vence. Mesma resolução = vídeos independentes.
+   */
+  private pairByShape(e: Extract<InboundEvent, { kind: "video" }>): { hdOf?: string; lowerThan?: string } {
+    if (!e.durationSec || !e.width || !e.height) return {};
+    const key = `${replyChat(e)}|${e.from}|${e.caption ?? ""}|${e.durationSec}`;
+    const now = Date.now();
+    const pixels = e.width * e.height;
+    const prev = this.recentVideos.get(key);
+    if (prev && prev.messageId !== e.messageId && now - prev.at <= 60_000 && prev.pixels !== pixels) {
+      return pixels > prev.pixels ? { hdOf: prev.messageId } : { lowerThan: prev.messageId };
+    }
+    this.recentVideos.set(key, { messageId: e.messageId, pixels, at: now });
+    if (this.recentVideos.size > 200) this.recentVideos.delete(this.recentVideos.keys().next().value!);
+    return {};
+  }
+
+  private async acceptHd(event: Extract<InboundEvent, { kind: "video" }>, parentId: string, by: "protocol" | "shape"): Promise<boolean> {
     if (event.fileSize !== undefined && event.fileSize > MAX_INBOUND_BYTES) {
       this.log.info("versão HD ignorada: acima do limite de download; vale a normal", { reason: "hd-too-large", fileSize: event.fileSize });
       return false;
@@ -189,7 +218,7 @@ export class StickerBot {
       return false;
     }
     addBounded(this.superseded, parentId);
-    this.log.info("versão HD recebida: substitui o vídeo normal", { reason: "hd-replaces-normal", normalJobId: parent?.id });
+    this.log.info("versão HD recebida: substitui o vídeo normal", { reason: "hd-replaces-normal", by, normalJobId: parent?.id });
     return true;
   }
 

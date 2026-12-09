@@ -102,3 +102,54 @@ test("HD acima do limite de download: ignorada, vale a normal", async () => {
   assert.equal(((await pNormal) as ProcessingJob).status, "delivered");
   assert.equal(stickers(api), 1);
 });
+
+test("inbound: marcação HD direto na mensagem (sem envelope) também é reconhecida; duração e resolução vão no evento", () => {
+  const msg = {
+    key: { id: "hd2", remoteJid: GROUP, participant: "1@s.whatsapp.net" },
+    message: {
+      videoMessage: { mimetype: "video/mp4", caption: ".sfig", seconds: 6, width: 720, height: 720 },
+      messageContextInfo: { messageAssociation: { associationType: 5, parentMessageKey: { id: "sd2" } } },
+    },
+  } as unknown as WAMessage;
+  assert.equal(hdParentId(msg), "sd2");
+  const r = toInboundEvent(msg, "notify", { allowedGroups: new Set([GROUP]), allowFromMe: false });
+  assert.ok(r.ok && r.event.kind === "video");
+  if (!r.ok || r.event.kind !== "video") return;
+  assert.equal(r.event.durationSec, 6);
+  assert.equal(r.event.width, 720);
+});
+
+// Sem a marcação do protocolo: pareamento por chat, autor, legenda e duração com resolução diferente.
+const sdShape = { ...normal, durationSec: 6, width: 368, height: 368 };
+const hdShape = { ...normal, messageId: "hd-shape", mediaId: "HD", durationSec: 6, width: 720, height: 720 };
+
+test("sem marcação: normal (368) e depois HD (720) → uma figurinha, da HD", async () => {
+  const { api, bot } = setup();
+  const [jn, jh] = (await Promise.all([bot.handle(sdShape), bot.handle(hdShape)])) as ProcessingJob[];
+  assert.equal(jn!.status, "superseded");
+  assert.equal(jh!.status, "delivered");
+  assert.equal(stickers(api), 1);
+  assert.ok(reactionsOn(api).includes("normal:✅"));
+});
+
+test("sem marcação: HD primeiro e normal depois → normal ignorada", async () => {
+  const { api, bot } = setup();
+  await bot.handle({ ...hdShape, messageId: "first-hd" });
+  assert.equal(await bot.handle({ ...sdShape, messageId: "late-sd" }), undefined);
+  assert.equal(stickers(api), 1);
+});
+
+test("sem marcação: mesmo vídeo duas vezes na MESMA resolução → são pedidos independentes", async () => {
+  const { api, bot } = setup();
+  await bot.handle({ ...sdShape, messageId: "a1" });
+  await bot.handle({ ...sdShape, messageId: "a2" });
+  assert.equal(stickers(api), 2);
+});
+
+test("sem marcação: legenda ou duração diferente não pareia", async () => {
+  const { api, bot } = setup();
+  await bot.handle({ ...sdShape, messageId: "b1" });
+  await bot.handle({ ...hdShape, messageId: "b2", caption: "outra" });
+  await bot.handle({ ...hdShape, messageId: "b3", durationSec: 7 });
+  assert.equal(stickers(api), 3);
+});
