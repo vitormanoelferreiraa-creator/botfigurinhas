@@ -15,6 +15,7 @@ import { loadMusicConfig } from "./music/index.ts";
 import { OfflineSyncDiagnostics } from "./baileys/offlineDiagnostics.ts";
 import { ConnectionHealth, startHealthMonitor } from "./baileys/health.ts";
 import { ConnectionWatchdog } from "./baileys/watchdog.ts";
+import { InFlightTracker } from "./baileys/inflight.ts";
 import { auditAuthDir, auditJobsDir, diskFreeMb, touchPersistenceMarker } from "./util/startupAudit.ts";
 import { createLogger, errorFields } from "./util/logger.ts";
 import { resetSessionIfRequested, type AuthStoreStats } from "./baileys/authStore.ts";
@@ -58,11 +59,13 @@ async function main(): Promise<void> {
 
   // Saúde da conexão a cada HEALTH_LOG_INTERVAL_S (padrão 300 s; 0 desliga). Só observa.
   const health = new ConnectionHealth();
+  const inflight = new InFlightTracker();
   const healthEvery = Number(process.env.HEALTH_LOG_INTERVAL_S ?? 300);
   let sessionStats: AuthStoreStats | undefined;
   startHealthMonitor(log.child({ component: "health" }), health, Number.isFinite(healthEvery) ? healthEvery * 1000 : 300_000, {
     // Só contadores do armazenamento da sessão (nunca nomes de arquivo ou conteúdo).
     extra: () => (sessionStats ? { session: { corruptIsolated: sessionStats.corrupt, writeErrors: sessionStats.writeErrors } } : {}),
+    processing: inflight,
   });
 
   // Mesma instância no SocketRef (grava o que é enviado) e no getMessage (atende reenvios).
@@ -79,6 +82,7 @@ async function main(): Promise<void> {
   const app = buildBaileysApp(cfg, bcfg, log, ref, {
     syncState,
     music: loadMusicConfig(cfg.dataDir),
+    inflight,
     ...(watchdog ? { onWhatsAppTimeout: () => watchdog.onTimeout() } : {}),
   });
 

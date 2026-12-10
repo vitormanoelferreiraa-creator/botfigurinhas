@@ -9,8 +9,9 @@
  * mensagem, nome, conteúdo ou texto de erro bruto é guardado ou logado.
  */
 import type { Logger } from "../util/logger.ts";
+import type { ProcessingSnapshot } from "./inflight.ts";
 
-export type HealthVerdict = "connecting" | "closed" | "healthy" | "silent" | "decrypt-failing";
+export type HealthVerdict = "connecting" | "closed" | "healthy" | "silent" | "stalled" | "decrypt-failing";
 
 /** Categoria fixa da falha de descriptografia (a partir do texto do Baileys, nunca repassado). */
 export type DecryptFailureKind = "missing-keys" | "absent" | "no-session" | "bad-mac" | "other";
@@ -29,6 +30,8 @@ export function classifyDecryptFailure(text: string | undefined): DecryptFailure
 
 interface Window {
   frames: number;
+  /** Quadros com tag "message" (mensagem chegando pelo socket, antes do Baileys tratar). */
+  messageFrames: number;
   upserts: number;
   messages: number;
   decryptedOk: number;
@@ -38,6 +41,7 @@ interface Window {
 
 const zeroWindow = (): Window => ({
   frames: 0,
+  messageFrames: 0,
   upserts: 0,
   messages: 0,
   decryptedOk: 0,
@@ -58,6 +62,14 @@ export interface HealthOptions {
   silentAfterMs?: number;
   /** Falhas de descriptografia na janela, sem nenhuma mensagem legível, para "decrypt-failing". Padrão 3. */
   decryptFailThreshold?: number;
+  /**
+   * "stalled": chegaram quadros de mensagem pelo socket, mas o Baileys não
+   * entregou nenhum messages.upsert há mais que isso. O socket parece vivo
+   * (keep-alive), mas as mensagens não chegam ao bot. Padrão 120 s.
+   */
+  stalledAfterMs?: number;
+  /** Mínimo de quadros de mensagem sem upsert para "stalled" (evita alarme por um quadro avulso). Padrão 3. */
+  stalledMinFrames?: number;
 }
 
 /** Evento mínimo de socket (o `sock.ws` do Baileys é um EventEmitter). */
@@ -74,12 +86,18 @@ export class ConnectionHealth {
   private readonly now: () => number;
   private readonly silentAfterMs: number;
   private readonly decryptFailThreshold: number;
+  private readonly stalledAfterMs: number;
+  private readonly stalledMinFrames: number;
   private readonly startedAt: number;
   private generation = 0;
   private state: "connecting" | "open" | "closed" = "connecting";
   private openedAt: number | undefined;
   private lastFrameAt: number | undefined;
   private lastUpsertAt: number | undefined;
+  /** Quadros de mensagem desde o último upsert (deste socket) e quando chegou o primeiro deles. */
+  private unmatchedMsgFrames = 0;
+  private firstUnmatchedMsgFrameAt: number | undefined;
+  private lastMessageFrameAt: number | undefined;
   private lastDecryptedAt: number | undefined;
   private lastCloseCode: number | undefined;
   private opens = 0;
@@ -93,6 +111,8 @@ export class ConnectionHealth {
     this.now = opts.now ?? Date.now;
     this.silentAfterMs = opts.silentAfterMs ?? 120_000;
     this.decryptFailThreshold = opts.decryptFailThreshold ?? 3;
+    this.stalledAfterMs = opts.stalledAfterMs ?? 120_000;
+    this.stalledMinFrames = opts.stalledMinFrames ?? 3;
     this.startedAt = this.now();
     this.windowStartedAt = this.startedAt;
   }
@@ -103,11 +123,21 @@ export class ConnectionHealth {
     this.state = "connecting";
     this.openedAt = undefined;
     this.offlineDelivered = undefined;
-    ws.on("frame", () => {
+    this.unmatchedMsgFrames = 0;
+    this.firstUnmatchedMsgFrameAt = undefined;
+    ws.on("frame", (frame?: unknown) => {
       if (gen !== this.generation) return;
-      this.lastFrameAt = this.now();
+      const t = this.now();
+      this.lastFrameAt = t;
       this.window.frames++;
       this.totals.frames++;
+      // Só a tag do nó (nunca atributos ou conteúdo).
+      if ((frame as { tag?: unknown } | undefined)?.tag === "message") {
+        this.lastMessageFrameAt = t;
+        this.window.messageFrames++;
+        this.totals.messageFrames++;
+        if (this.unmatchedMsgFrames++ === 0) this.firstUnmatchedMsgFrameAt = t;
+      }
     });
   }
 
@@ -130,6 +160,8 @@ export class ConnectionHealth {
   onUpsert(upsert: UpsertLike): void {
     const t = this.now();
     this.lastUpsertAt = t;
+    this.unmatchedMsgFrames = 0;
+    this.firstUnmatchedMsgFrameAt = undefined;
     for (const w of [this.window, this.totals]) w.upserts++;
     for (const m of upsert.messages ?? []) {
       for (const w of [this.window, this.totals]) w.messages++;
@@ -154,6 +186,11 @@ export class ConnectionHealth {
     const t = this.now();
     const since = this.lastFrameAt ?? this.openedAt ?? t;
     if (t - since > this.silentAfterMs) return "silent";
+    if (this.unmatchedMsgFrames >= this.stalledMinFrames && this.firstUnmatchedMsgFrameAt !== undefined) {
+      // Conta a partir da abertura se o quadro veio antes (fila offline).
+      const from = Math.max(this.firstUnmatchedMsgFrameAt, this.openedAt ?? this.firstUnmatchedMsgFrameAt);
+      if (t - from > this.stalledAfterMs) return "stalled";
+    }
     if (sumFailures(this.window) >= this.decryptFailThreshold && this.window.decryptedOk === 0) return "decrypt-failing";
     return "healthy";
   }
@@ -171,6 +208,8 @@ export class ConnectionHealth {
       offlineDelivered: this.offlineDelivered,
       lastFrameSecAgo: ago(this.lastFrameAt),
       lastUpsertSecAgo: ago(this.lastUpsertAt),
+      lastMessageFrameSecAgo: ago(this.lastMessageFrameAt),
+      messageFramesWithoutUpsert: this.unmatchedMsgFrames,
       lastDecryptedSecAgo: ago(this.lastDecryptedAt),
       windowSec: Math.round((t - this.windowStartedAt) / 1000),
       window: structuredClone(this.window),
@@ -197,7 +236,15 @@ export interface HealthMonitorOptions {
   extra?: () => Record<string, unknown>;
   /** Relatórios seguidos com "decrypt-failing" para declarar a sessão degradada. Padrão 2. */
   degradedAfterReports?: number;
+  /** Mensagens em tratamento (InFlightTracker); entra no relatório como `processing`. */
+  processing?: { snapshot(): ProcessingSnapshot };
+  /** Mensagem em tratamento há mais que isso gera aviso no relatório. Padrão 5 min. */
+  processingStuckAfterMs?: number;
 }
+
+/** Texto fixo do aviso de tratamento preso (também usado nos testes). */
+export const PROCESSING_STUCK_MSG =
+  "processamento: mensagem em tratamento há muito tempo (a conexão entrega, mas o bot não termina de tratar)";
 
 /** Texto fixo do alerta de sessão degradada (também usado nos testes). */
 export const SESSION_DEGRADED_MSG =
@@ -208,11 +255,16 @@ export function startHealthMonitor(log: Logger, health: ConnectionHealth, interv
   const degradedAfter = Math.max(1, opts.degradedAfterReports ?? 2);
   let failingStreak = 0;
   const timer = setInterval(() => {
-    const s = { ...health.report(), ...(opts.extra?.() ?? {}) };
+    const processing = opts.processing?.snapshot();
+    const s: Record<string, unknown> = { ...health.report(), ...(opts.extra?.() ?? {}), ...(processing ? { processing } : {}) };
     if (s.verdict === "healthy") log.info("saúde da conexão", s);
     else log.warn("saúde da conexão: atenção", s);
     failingStreak = s.verdict === "decrypt-failing" ? failingStreak + 1 : 0;
     // Uma vez por sequência: o aviso fica visível sem inundar o log.
+    const stuckSec = Math.round((opts.processingStuckAfterMs ?? 300_000) / 1000);
+    if (processing?.oldestSec !== undefined && processing.oldestSec > stuckSec) {
+      log.warn(PROCESSING_STUCK_MSG, { inFlight: processing.inFlight, oldestSec: processing.oldestSec });
+    }
     if (failingStreak === degradedAfter) log.error(SESSION_DEGRADED_MSG, { reports: failingStreak, windowSec: s.windowSec, decryptFailures: (s.window as Window | undefined)?.decryptFailures });
   }, intervalMs);
   timer.unref();

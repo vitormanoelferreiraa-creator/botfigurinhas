@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { ConnectionHealth, STUB_CIPHERTEXT, classifyDecryptFailure, startHealthMonitor } from "../src/baileys/health.ts";
+import { ConnectionHealth, PROCESSING_STUCK_MSG, STUB_CIPHERTEXT, classifyDecryptFailure, startHealthMonitor } from "../src/baileys/health.ts";
+import { InFlightTracker } from "../src/baileys/inflight.ts";
 import { createBaileysLogger } from "../src/baileys/logger.ts";
 import type { Logger } from "../src/util/logger.ts";
 
@@ -145,4 +146,95 @@ test("saúde: o log periódico não contém dados pessoais; atenção vai como w
 test("saúde: intervalo 0 desliga o monitor", () => {
   const stop = startHealthMonitor({} as Logger, new ConnectionHealth(), 0);
   stop();
+});
+
+// ---------------- "stalled": mensagens chegam pelo socket, mas não viram upsert ----------------
+
+test("saúde: quadros de mensagem sem nenhum upsert por mais de 2 min = stalled", () => {
+  const c = clock();
+  const h = new ConnectionHealth({ now: c.now });
+  const ws = new EventEmitter();
+  h.attach(ws);
+  h.onConnectionUpdate({ connection: "open" });
+  for (let i = 0; i < 3; i++) ws.emit("frame", { tag: "message" });
+  c.advance(60_000);
+  ws.emit("frame", { tag: "iq" }); // keep-alive: socket "vivo"
+  assert.equal(h.verdict(), "healthy", "ainda dentro do prazo");
+  c.advance(61_000);
+  ws.emit("frame", { tag: "iq" });
+  assert.equal(h.verdict(), "stalled");
+  assert.equal(h.snapshot().messageFramesWithoutUpsert, 3);
+  // Um upsert prova que o Baileys voltou a entregar.
+  h.onUpsert({ type: "notify", messages: [okMsg] });
+  assert.equal(h.verdict(), "healthy");
+  assert.equal(h.snapshot().messageFramesWithoutUpsert, 0);
+});
+
+test("saúde: grupo quieto (sem quadros de mensagem) nunca é stalled; poucos quadros também não", () => {
+  const c = clock();
+  const h = new ConnectionHealth({ now: c.now });
+  const ws = new EventEmitter();
+  h.attach(ws);
+  h.onConnectionUpdate({ connection: "open" });
+  for (let i = 0; i < 20; i++) {
+    c.advance(30_000);
+    ws.emit("frame", { tag: "iq" });
+  }
+  assert.equal(h.verdict(), "healthy");
+  ws.emit("frame", { tag: "message" });
+  ws.emit("frame", { tag: "message" });
+  c.advance(30_000);
+  ws.emit("frame", { tag: "iq" });
+  c.advance(100_000);
+  ws.emit("frame", { tag: "iq" });
+  assert.equal(h.verdict(), "healthy", "2 quadros < mínimo de 3");
+});
+
+test("saúde: quadros de mensagem vêm antes da abertura (fila offline): prazo conta da abertura; socket novo zera", () => {
+  const c = clock();
+  const h = new ConnectionHealth({ now: c.now });
+  const ws = new EventEmitter();
+  h.attach(ws);
+  for (let i = 0; i < 5; i++) ws.emit("frame", { tag: "message" });
+  c.advance(200_000);
+  h.onConnectionUpdate({ connection: "open" });
+  ws.emit("frame", { tag: "iq" });
+  assert.equal(h.verdict(), "healthy");
+  c.advance(121_000);
+  ws.emit("frame", { tag: "iq" });
+  assert.equal(h.verdict(), "stalled");
+  const ws2 = new EventEmitter();
+  h.attach(ws2);
+  h.onConnectionUpdate({ connection: "open" });
+  ws.emit("frame", { tag: "message" }); // socket antigo: ignorado
+  assert.equal(h.snapshot().messageFramesWithoutUpsert, 0);
+  assert.equal(h.verdict(), "healthy");
+});
+
+test("saúde: relatório inclui o processamento e avisa mensagem presa, sem dados pessoais", async () => {
+  const lines: Array<{ level: string; msg: string; f?: Record<string, unknown> }> = [];
+  const logger: Logger = {
+    debug: () => {},
+    info: (msg, f) => void lines.push({ level: "info", msg, f }),
+    warn: (msg, f) => void lines.push({ level: "warn", msg, f }),
+    error: () => {},
+    child: () => logger,
+  };
+  let t = 1_000_000;
+  const inflight = new InFlightTracker(() => t);
+  inflight.start();
+  const done = inflight.start();
+  t += 400_000;
+  done();
+  done(); // repetir não conta de novo
+  assert.deepEqual(inflight.snapshot(), { inFlight: 1, oldestSec: 400, started: 2, finished: 1 });
+  const h = new ConnectionHealth();
+  h.attach(new EventEmitter());
+  h.onConnectionUpdate({ connection: "open" });
+  const stop = startHealthMonitor(logger, h, 20, { processing: inflight });
+  await new Promise((r) => setTimeout(r, 50));
+  stop();
+  assert.ok(lines.some((l) => l.msg === PROCESSING_STUCK_MSG && l.level === "warn" && l.f?.oldestSec === 400));
+  assert.ok(lines.some((l) => (l.f?.processing as { inFlight?: number } | undefined)?.inFlight === 1));
+  assert.doesNotMatch(JSON.stringify(lines), PERSONAL);
 });

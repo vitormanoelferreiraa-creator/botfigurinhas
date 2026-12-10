@@ -120,3 +120,12 @@ test("watchdog: reinício recusado (encerrando/reconexão já agendada) não con
   d.w.check();
   assert.equal(d.state.restarts.length, 2, "tentou de novo sem esperar o intervalo mínimo");
 });
+
+test("watchdog: stalled (mensagens chegam mas não são entregues ao bot) → reinicia só o socket", () => {
+  const d = dog("stalled");
+  d.w.check();
+  assert.deepEqual(d.state.restarts, ["stalled"]);
+  d.advance(60_000);
+  d.w.check();
+  assert.deepEqual(d.state.restarts, ["stalled"], "respeita o intervalo mínimo");
+});

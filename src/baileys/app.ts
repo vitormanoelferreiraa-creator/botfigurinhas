@@ -21,6 +21,8 @@ export interface UpsertDeps {
   logger: Logger;
   /** Estado da fila offline da conexão (só para os logs de diagnóstico). */
   syncState?: { readonly pendingNotificationsReceived: boolean };
+  /** Marca cada mensagem aceita do início ao fim do tratamento (diagnóstico de travamento). */
+  inflight?: { start(): () => void };
 }
 
 /**
@@ -62,8 +64,12 @@ export function createUpsertHandler(deps: UpsertDeps) {
         kind: r.event.kind, fromMe: !!msg.key.fromMe, ...timing, types: msg.message ? Object.keys(msg.message) : [], ...shape,
       });
       deps.chat.remember(msg);
+      const done = deps.inflight?.start();
       jobs.push(
-        deps.bot.handle(r.event).catch((e) => deps.logger.error("falha ao tratar mensagem", { kind: r.event.kind, ...errorFields(e) })),
+        deps.bot
+          .handle(r.event)
+          .catch((e) => deps.logger.error("falha ao tratar mensagem", { kind: r.event.kind, ...errorFields(e) }))
+          .finally(() => done?.()),
       );
     }
     await Promise.all(jobs);
@@ -76,7 +82,7 @@ export function buildBaileysApp(
   bcfg: BaileysConfig,
   logger: Logger,
   socket: BaileysSocketLike,
-  opts: { syncState?: UpsertDeps["syncState"]; download?: MediaDownloader; music?: MusicConfig; onWhatsAppTimeout?: BaileysChatOptions["onTimeout"] } = {},
+  opts: { syncState?: UpsertDeps["syncState"]; download?: MediaDownloader; music?: MusicConfig; onWhatsAppTimeout?: BaileysChatOptions["onTimeout"]; inflight?: UpsertDeps["inflight"] } = {},
 ) {
   const { jobs, composer } = buildCore(cfg, logger);
   // Mesma lista nas três barreiras: entrada, bot e envio.
@@ -127,6 +133,10 @@ export function buildBaileysApp(
     isOwnEcho: (id) => chat.sentByBot(id),
     ...(bcfg.appendMaxAgeSec !== undefined ? { appendMaxAgeSec: bcfg.appendMaxAgeSec } : {}),
   };
-  const onUpsert = createUpsertHandler({ filter, chat, bot: router, logger, ...(opts.syncState ? { syncState: opts.syncState } : {}) });
+  const onUpsert = createUpsertHandler({
+    filter, chat, bot: router, logger,
+    ...(opts.syncState ? { syncState: opts.syncState } : {}),
+    ...(opts.inflight ? { inflight: opts.inflight } : {}),
+  });
   return { jobs, composer, chat, delivery, bot, music, onUpsert, allowlist };
 }

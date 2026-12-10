@@ -4,6 +4,8 @@
  *
  * Gatilhos:
  *  - veredito "silent" do ConnectionHealth (socket aberto sem tráfego);
+ *  - veredito "stalled": mensagens chegam pelo socket, mas o Baileys não as
+ *    entrega ao bot (o WhatsApp mostra "conectado", mas o bot não responde);
  *  - prazos estourados em operações do WhatsApp (envio/download), N vezes
  *    dentro de uma janela: a conexão está "meio morta".
  *
@@ -16,7 +18,7 @@
 import type { Logger } from "../util/logger.ts";
 import type { HealthVerdict } from "./health.ts";
 
-export type RestartReason = "silent" | "timeouts";
+export type RestartReason = "silent" | "stalled" | "timeouts";
 
 export interface WatchdogOptions {
   health: { verdict(): HealthVerdict };
@@ -66,7 +68,7 @@ export class ConnectionWatchdog {
   /** Verificação periódica do veredito de saúde. */
   check(): void {
     const verdict = this.o.health.verdict();
-    if (verdict === "silent") this.tryRestart("silent", { verdict });
+    if (verdict === "silent" || verdict === "stalled") this.tryRestart(verdict, { verdict });
   }
 
   /** Verifica a cada `everyMs` (timer unref). Devolve a função que para. */

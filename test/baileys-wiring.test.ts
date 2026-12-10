@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { DisconnectReason, type AnyMessageContent, type GroupMetadata, type MiscMessageGenerationOptions, type WAMessage, type WAMessageKey } from "baileys";
 import { loadBaileysConfig, loadConfig, type BaileysConfig } from "../src/config.ts";
 import { createUpsertHandler, buildBaileysApp } from "../src/baileys/app.ts";
+import { InFlightTracker } from "../src/baileys/inflight.ts";
 import { classifyDisconnect, GroupMetadataCache, SocketRef } from "../src/baileys/connection.ts";
 import type { BaileysSocketLike } from "../src/baileys/BaileysChat.ts";
 import type { InboundEvent } from "../src/bot/events.ts";
@@ -165,4 +166,22 @@ test("app Baileys: '.sfig' no grupo responde; outros grupos e envio direto bloqu
   assert.deepEqual(sock.sent, [GROUP]);
   await assert.rejects(a.chat.sendText(OTHER_GROUP, "x"), /não autorizada/);
   assert.deepEqual(sock.sent, [GROUP]);
+});
+
+test("upsert: cada mensagem aceita fica em tratamento até o bot terminar (também com erro)", async () => {
+  const inflight = new InFlightTracker();
+  let release!: () => void;
+  const onUpsert = createUpsertHandler({
+    filter: { allowedGroups: new Set([GROUP]), allowFromMe: false },
+    chat: { remember: () => {} },
+    bot: { handle: (e) => (e.messageId === "slow" ? new Promise<void>((r) => (release = r)) : Promise.reject(new Error("boom"))) },
+    logger: silentLogger,
+    inflight,
+  });
+  const p = onUpsert({ type: "notify", messages: [msg(GROUP, ".sfig", "slow"), msg(GROUP, ".sfig", "bad"), msg(OTHER_GROUP, ".sfig", "x")] });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(inflight.snapshot().inFlight, 1, "a que falhou já saiu; a de outro grupo nem entrou");
+  release();
+  await p;
+  assert.deepEqual(inflight.snapshot(), { inFlight: 0, oldestSec: undefined, started: 2, finished: 2 });
 });
