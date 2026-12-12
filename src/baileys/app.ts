@@ -13,6 +13,8 @@ import { ChatAllowlist } from "./selfChat.ts";
 import { MessageRouter } from "../bot/MessageRouter.ts";
 import { buildMusicModule, type MusicConfig } from "../music/index.ts";
 import { probe } from "../media/ffmpeg.ts";
+import { buildAutoPostModule, type AutoPostConfig } from "../autopost/index.ts";
+import { createStickerCollector, installStickerCaptureHook } from "./stickerCapture.ts";
 
 export interface UpsertDeps {
   filter: InboundFilter;
@@ -82,7 +84,14 @@ export function buildBaileysApp(
   bcfg: BaileysConfig,
   logger: Logger,
   socket: BaileysSocketLike,
-  opts: { syncState?: UpsertDeps["syncState"]; download?: MediaDownloader; music?: MusicConfig; onWhatsAppTimeout?: BaileysChatOptions["onTimeout"]; inflight?: UpsertDeps["inflight"] } = {},
+  opts: {
+    syncState?: UpsertDeps["syncState"];
+    download?: MediaDownloader;
+    music?: MusicConfig;
+    autopost?: AutoPostConfig;
+    onWhatsAppTimeout?: BaileysChatOptions["onTimeout"];
+    inflight?: UpsertDeps["inflight"];
+  } = {},
 ) {
   const { jobs, composer } = buildCore(cfg, logger);
   // Mesma lista nas três barreiras: entrada, bot e envio.
@@ -133,10 +142,39 @@ export function buildBaileysApp(
     isOwnEcho: (id) => chat.sentByBot(id),
     ...(bcfg.appendMaxAgeSec !== undefined ? { appendMaxAgeSec: bcfg.appendMaxAgeSec } : {}),
   };
-  const onUpsert = createUpsertHandler({
+  const handleUpsert = createUpsertHandler({
     filter, chat, bot: router, logger,
     ...(opts.syncState ? { syncState: opts.syncState } : {}),
     ...(opts.inflight ? { inflight: opts.inflight } : {}),
   });
-  return { jobs, composer, chat, delivery, bot, music, onUpsert, allowlist };
+  // Figurinhas automáticas (AUTOPOST_MODE): módulo separado. Aqui só entram o
+  // envio (reenvio da referência, sem baixar nem subir mídia) e a captura das
+  // figurinhas vistas nas conversas autorizadas.
+  const autopost = opts.autopost
+    ? buildAutoPostModule({
+        config: opts.autopost,
+        publisher: {
+          publish: (chatId, sticker) =>
+            sticker.type === "ref" ? chat.repostSticker(chatId, sticker.ref.raw) : chat.sendStickerData(chatId, sticker.data, { animated: sticker.animated }),
+        },
+        defaultTargets: () => [...bcfg.groupJids],
+        logger,
+      })
+    : undefined;
+  let onUpsert = handleUpsert;
+  if (autopost) {
+    installStickerCaptureHook();
+    const collect = createStickerCollector({
+      sink: autopost.library,
+      allowedChats: allowlist,
+      isOwnEcho: (id) => chat.sentByBot(id),
+      ...(bcfg.appendMaxAgeSec !== undefined ? { appendMaxAgeSec: bcfg.appendMaxAgeSec } : {}),
+      logger: logger.child({ component: "autopost" }),
+    });
+    onUpsert = async (upsert) => {
+      collect(upsert);
+      await handleUpsert(upsert);
+    };
+  }
+  return { jobs, composer, chat, delivery, bot, music, autopost, onUpsert, allowlist };
 }

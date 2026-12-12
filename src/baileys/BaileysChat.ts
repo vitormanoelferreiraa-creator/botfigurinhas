@@ -18,7 +18,7 @@ import { silentLogger, type Logger } from "../util/logger.ts";
 import { withTimeout } from "../util/timeout.ts";
 import { createBaileysLogger } from "./logger.ts";
 import { toNumber } from "./inbound.ts";
-import { analyzeRawSticker, findRawStickers, hasSoundStickerEnvelope, looksLikeAudioMessage } from "./rawProto.ts";
+import { analyzeRawSticker, FIELD, findBytes, findRawStickers, hasSoundStickerEnvelope, looksLikeAudioMessage, parseRawFields } from "./rawProto.ts";
 import { attachStickerAudio, detachStickerAudio, installStickerAudioPatch, markSoundStickerMessage } from "./stickerAudioPatch.ts";
 
 /** Subconjunto do socket do Baileys usado aqui (o WASocket real é compatível). */
@@ -202,6 +202,11 @@ export class BaileysChat implements ChatPort {
     return this.send(chatId, { sticker: await readFile(webpPath), isAnimated: opts.animated ?? true }, opts.replyTo);
   }
 
+  /** Figurinha a partir de bytes em memória (nada é gravado em disco). */
+  sendStickerData(chatId: string, data: Buffer, opts: { animated?: boolean } = {}): Promise<string> {
+    return this.send(chatId, { sticker: data, isAnimated: opts.animated ?? false });
+  }
+
   /** Nota de voz (ptt) com OGG/Opus — exatamente o arquivo gerado pelo motor. */
   async sendVoiceNote(chatId: string, oggPath: string, opts: { replyTo?: string; seconds?: number } = {}): Promise<string> {
     this.assertAllowed(chatId);
@@ -259,24 +264,62 @@ export class BaileysChat implements ChatPort {
     delete audioFields.ptt;
     delete audioFields.waveform;
     const audioBytes = proto.Message.AudioMessage.encode(proto.Message.AudioMessage.create(audioFields)).finish();
-    attachStickerAudio(stickerMsg.fileSha256, audioBytes);
+    return this.relaySticker(chatId, stickerMsg, audioBytes, opts.replyTo);
+  }
+
+  /**
+   * Reenvia uma figurinha que JÁ ESTÁ nos servidores do WhatsApp (figurinhas
+   * automáticas): `raw` é o StickerMessage bruto guardado no acervo, com o
+   * áudio no campo 26 quando é sonora. Não baixa nem sobe mídia.
+   */
+  async repostSticker(chatId: string, raw: Uint8Array): Promise<string> {
+    this.assertAllowed(chatId);
+    // O schema do Baileys descarta o campo 26; o áudio é lido dos bytes brutos.
+    const audioBytes = findBytes(parseRawFields(raw), FIELD.STICKER_AUDIO);
+    const stickerMsg = proto.Message.StickerMessage.decode(raw);
+    if (!stickerMsg.fileSha256?.length || !stickerMsg.mediaKey?.length || !stickerMsg.directPath) {
+      throw new Error("Referência de figurinha incompleta");
+    }
+    return this.relaySticker(chatId, stickerMsg, audioBytes);
+  }
+
+  /**
+   * Envia um StickerMessage pronto com relayMessage. Com `audioBytes`, sai como
+   * figurinha sonora no formato do app (envelope #134 + AudioMessage no campo 26);
+   * sem, como figurinha comum. Os bytes são conferidos antes do envio.
+   */
+  private async relaySticker(chatId: string, stickerMsg: proto.Message.IStickerMessage, audioBytes: Uint8Array | undefined, replyTo?: string): Promise<string> {
+    this.assertAllowed(chatId);
+    const sock = this.sock;
+    const userId = sock.user?.id;
+    if (!sock.relayMessage || !userId) throw new Error("Socket do Baileys sem relay/usuário: envio de figurinha indisponível");
+    const sha = stickerMsg.fileSha256;
+    if (!sha?.length) throw new Error("Figurinha sem fileSha256");
+    if (audioBytes) {
+      installStickerAudioPatch();
+      attachStickerAudio(sha, audioBytes);
+    }
 
     try {
-      const msg = generateWAMessageFromContent(chatId, { stickerMessage: stickerMsg }, { ...this.sendOptions(chatId, opts.replyTo), userJid: userId });
+      const msg = generateWAMessageFromContent(chatId, { stickerMessage: stickerMsg }, { ...this.sendOptions(chatId, replyTo), userJid: userId });
       const id = msg.key.id;
-      if (!id || !msg.message) throw new Error("Baileys não gerou a mensagem da figurinha sonora");
+      if (!id || !msg.message) throw new Error("Baileys não gerou a mensagem da figurinha");
       // A Message que contém o stickerMessage (a de fora ou a de dentro da temporária).
       const holder = msg.message.stickerMessage ? msg.message : msg.message.ephemeralMessage?.message;
       if (!holder?.stickerMessage) throw new Error("Figurinha não encontrada na mensagem gerada");
-      markSoundStickerMessage(holder);
+      if (audioBytes) markSoundStickerMessage(holder);
 
-      // Conferência dos bytes que serão enviados: envelope #134 e exatamente uma
-      // figurinha, com o AudioMessage no campo 26.
+      // Conferência dos bytes que serão enviados: exatamente uma figurinha; na
+      // sonora, envelope #134 e o AudioMessage no campo 26; na comum, sem áudio.
       const encoded = proto.Message.encode(msg.message).finish();
       const stickers = findRawStickers(encoded);
       const analysis = stickers.length === 1 ? analyzeRawSticker(stickers[0]!) : undefined;
-      if (!hasSoundStickerEnvelope(encoded) || !analysis || !looksLikeAudioMessage(analysis) || !analysis.audioBytes?.equals(Buffer.from(audioBytes))) {
-        throw new Error("Figurinha sonora fora do formato do app (envelope #134 + áudio); envio cancelado");
+      if (audioBytes) {
+        if (!hasSoundStickerEnvelope(encoded) || !analysis || !looksLikeAudioMessage(analysis) || !analysis.audioBytes?.equals(Buffer.from(audioBytes))) {
+          throw new Error("Figurinha sonora fora do formato do app (envelope #134 + áudio); envio cancelado");
+        }
+      } else if (!analysis || analysis.hasField26) {
+        throw new Error("Figurinha comum fora do formato esperado; envio cancelado");
       }
 
       // Registra ANTES do relay: o eco pode chegar antes de o relay retornar.
@@ -285,7 +328,7 @@ export class BaileysChat implements ChatPort {
       this.remember(msg);
       return id;
     } catch (e) {
-      detachStickerAudio(stickerMsg.fileSha256);
+      if (audioBytes) detachStickerAudio(sha);
       throw e;
     }
   }

@@ -240,3 +240,32 @@ export function looksLikeAudioMessage(a: StickerAudioAnalysis): boolean {
   const au = a.audio;
   return !!au && au.parses && !!au.mimetype?.startsWith("audio/") && au.hasMediaKey && au.hasDirectPath;
 }
+
+/**
+ * Copia da mensagem bruta sem os campos de primeiro nível em `drop`. Os demais
+ * campos saem byte a byte iguais (inclusive os que o schema do Baileys não
+ * conhece, como o áudio #26 da figurinha sonora).
+ */
+export function stripRawFields(input: Uint8Array, drop: ReadonlySet<number>): Buffer {
+  const buf = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+  const keep: Buffer[] = [];
+  let pos = 0;
+  while (pos < buf.length) {
+    const start = pos;
+    let tag: bigint;
+    [tag, pos] = readVarint(buf, pos);
+    const field = Number(tag >> 3n);
+    const wire = Number(tag & 7n);
+    if (field === 0) throw new Error("número de campo 0 inválido");
+    if (wire === 0) [, pos] = readVarint(buf, pos);
+    else if (wire === 1 || wire === 5) pos += wire === 1 ? 8 : 4;
+    else if (wire === 2) {
+      let len: bigint;
+      [len, pos] = readVarint(buf, pos);
+      pos += Number(len);
+    } else throw new Error(`wire type ${wire} não suportado`);
+    if (pos > buf.length) throw new Error("fim inesperado do buffer");
+    if (!drop.has(field)) keep.push(buf.subarray(start, pos));
+  }
+  return Buffer.concat(keep);
+}

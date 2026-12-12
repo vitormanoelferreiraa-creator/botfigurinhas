@@ -12,6 +12,7 @@ import { buildBaileysApp } from "./baileys/app.ts";
 import { GroupMetadataCache, OfflineSyncState, SocketRef, startBaileys } from "./baileys/connection.ts";
 import { SentMessageStore } from "./baileys/messageStore.ts";
 import { loadMusicConfig } from "./music/index.ts";
+import { loadAutoPostConfig } from "./autopost/index.ts";
 import { OfflineSyncDiagnostics } from "./baileys/offlineDiagnostics.ts";
 import { ConnectionHealth, startHealthMonitor } from "./baileys/health.ts";
 import { ConnectionWatchdog } from "./baileys/watchdog.ts";
@@ -82,6 +83,8 @@ async function main(): Promise<void> {
   const app = buildBaileysApp(cfg, bcfg, log, ref, {
     syncState,
     music: loadMusicConfig(cfg.dataDir),
+    // Figurinha de vídeo convertida respeita o mesmo STICKER_MAX_KB das do bot.
+    autopost: { ...loadAutoPostConfig(cfg.dataDir), animatedMaxBytes: cfg.stickerMaxBytes },
     inflight,
     ...(watchdog ? { onWhatsAppTimeout: () => watchdog.onTimeout() } : {}),
   });
@@ -153,12 +156,16 @@ async function main(): Promise<void> {
   sessionStats = conn.sessionStats;
   restartSocket = (reason) => conn.restartSocket(reason);
   watchdog?.start();
+  // Figurinhas automáticas (só com AUTOPOST_MODE=on): o primeiro ciclo é no próximo horário cheio.
+  app.autopost?.scheduler?.start();
   // Qualquer encerramento por erro daqui em diante espera as gravações da sessão (até 5 s).
   fatal.setBeforeExit(() => conn.flushSession(4000), 5000);
 
   const stop = (signal: NodeJS.Signals) => async () => {
     // Encerramento pedido de fora (painel da Discloud, Ctrl+C, falta de recurso no host).
     log.warn("sinal recebido; encerrando", { signal, uptimeSec: Math.round(process.uptime()) });
+    app.autopost?.scheduler?.stop();
+    await app.autopost?.flush().catch(() => undefined);
     await conn.stop().catch((e) => log.warn("falha ao fechar a conexão", errorDetails(e)));
     process.exit(0);
   };
