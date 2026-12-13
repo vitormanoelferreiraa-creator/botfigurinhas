@@ -207,7 +207,7 @@ test("nextSlot: ciclos alinhados à meia-noite local (Brasília) a cada 4 h", ()
 function schedulerWith(lib: StickerLibrary, publish: (chat: string, s: StickerPayload) => Promise<string>, now = Date.parse("2026-12-12T15:00:00Z")) {
   const waits: number[] = [];
   const sched = new AutoPostScheduler({
-    config: { intervalMin: 240, perCycle: 6, spreadMin: 45, soundShare: 0.5, repeatDays: 30, quietStartHour: 0, quietEndHour: 7, tzOffsetMin: -180, runOnStartSec: 0 },
+    config: { intervalMin: 240, perCycle: 6, gapMinSec: 30, gapMaxSec: 60, soundShare: 0.5, repeatDays: 30, quietStartHour: 0, quietEndHour: 7, tzOffsetMin: -180, runOnStartSec: 0 },
     sources: [new GroupLibrarySource(lib)],
     publisher: { publish },
     targets: () => [GROUP],
@@ -242,7 +242,7 @@ test("ciclo: envia um de cada vez, espalhado na janela, e marca como enviado", a
   assert.equal(r.sent, 6);
   assert.equal(sent.length, 6);
   assert.equal(waits.length, 5);
-  assert.ok(waits.every((ms) => ms === (45 * 60_000) / 6), "intervalo médio da janela (rng 0,5)");
+  assert.ok(waits.every((ms) => ms === 45_000), "intervalo sorteado entre 30 e 60 s (rng 0,5 → 45 s)");
   assert.equal(lib.pick({ count: 50, soundShare: 0.5, repeatDays: 30 }).length, 4);
 });
 

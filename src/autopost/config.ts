@@ -14,8 +14,9 @@ export interface AutoPostConfig {
   intervalMin: number;
   /** Figurinhas por ciclo (padrão 30). */
   perCycle: number;
-  /** Os envios do ciclo ficam espalhados por esta janela (padrão 45 min), nunca em rajada. */
-  spreadMin: number;
+  /** Intervalo sorteado entre uma figurinha e a próxima, em segundos (padrão 30–60). Nunca em rajada. */
+  gapMinSec: number;
+  gapMaxSec: number;
   /** Fração com som em cada ciclo (0–1, padrão 0,5). Falta de um tipo é completada com o outro. */
   soundShare: number;
   /** Uma figurinha só volta depois de N dias (padrão 30). */
@@ -98,12 +99,16 @@ export function loadAutoPostConfig(dataDir: string, env: Env = process.env): Aut
   const badPack = packsRaw.filter((_, i) => !telegramPacks[i]);
   if (badPack.length) throw new Error(`AUTOPOST_TELEGRAM_PACKS tem nomes inválidos: ${badPack.join(", ")}`);
   const telegramToken = env.TELEGRAM_BOT_TOKEN?.trim() || undefined;
+  const gapMinSec = num(env, "AUTOPOST_GAP_MIN_S", 30, 5, 3600);
+  const gapMaxSec = num(env, "AUTOPOST_GAP_MAX_S", 60, 5, 3600);
+  if (gapMaxSec < gapMinSec) throw new Error("AUTOPOST_GAP_MAX_S deve ser maior ou igual a AUTOPOST_GAP_MIN_S");
   const targets = (env.AUTOPOST_TARGETS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   return {
     mode: rawMode,
     intervalMin: num(env, "AUTOPOST_INTERVAL_MIN", 240, 10, 24 * 60),
     perCycle: Math.round(num(env, "AUTOPOST_PER_CYCLE", 30, 1, 100)),
-    spreadMin: num(env, "AUTOPOST_SPREAD_MIN", 45, 0, 24 * 60),
+    gapMinSec,
+    gapMaxSec,
     soundShare: num(env, "AUTOPOST_SOUND_SHARE", 0.5, 0, 1),
     repeatDays: num(env, "AUTOPOST_REPEAT_DAYS", 30, 0, 365),
     maxAgeDays: num(env, "AUTOPOST_MAX_AGE_DAYS", 60, 1, 365),
@@ -128,7 +133,7 @@ export function describeAutoPostConfig(c: AutoPostConfig): Record<string, unknow
     mode: c.mode,
     intervalMin: c.intervalMin,
     perCycle: c.perCycle,
-    spreadMin: c.spreadMin,
+    gapSec: `${c.gapMinSec}-${c.gapMaxSec}`,
     soundShare: c.soundShare,
     repeatDays: c.repeatDays,
     maxAgeDays: c.maxAgeDays,

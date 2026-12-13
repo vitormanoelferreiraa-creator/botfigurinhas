@@ -12,7 +12,7 @@ const MAX_LOAD_RETRIES = 2;
 type Timer = ReturnType<typeof setTimeout>;
 
 export interface SchedulerDeps {
-  config: Pick<AutoPostConfig, "intervalMin" | "perCycle" | "spreadMin" | "soundShare" | "repeatDays" | "quietStartHour" | "quietEndHour" | "tzOffsetMin" | "runOnStartSec"> & {
+  config: Pick<AutoPostConfig, "intervalMin" | "perCycle" | "gapMinSec" | "gapMaxSec" | "soundShare" | "repeatDays" | "quietStartHour" | "quietEndHour" | "tzOffsetMin" | "runOnStartSec"> & {
     /** Máximo de figurinhas "pesadas" (vídeo convertido) por ciclo. Padrão: sem limite. */
     maxHeavyPerCycle?: number;
   };
@@ -54,8 +54,8 @@ export function isQuietHour(nowMs: number, startHour: number, endHour: number, t
 
 /**
  * Ciclo de figurinhas automáticas: a cada `intervalMin`, sorteia `perCycle`
- * figurinhas do acervo e envia UMA DE CADA VEZ, espalhadas ao longo de
- * `spreadMin` com intervalos aleatórios (nunca em rajada). Pula o horário de
+ * figurinhas das fontes e envia UMA DE CADA VEZ, com um intervalo sorteado
+ * entre `gapMinSec` e `gapMaxSec` (nunca em rajada). Pula o horário de
  * silêncio. Nunca roda dois ciclos ao mesmo tempo.
  */
 export class AutoPostScheduler {
@@ -179,11 +179,11 @@ export class AutoPostScheduler {
       const sounds = picked.filter((p) => p.sound).length;
       this.log.info("figurinhas automáticas: ciclo iniciado", { planned: picked.length, withSound: sounds, withoutSound: picked.length - sounds, disponiveis: bySource, destinos: targets.length });
 
-      // Intervalo médio = janela / quantidade; cada intervalo varia de 50% a 150%.
-      const avgGap = picked.length > 1 ? (c.spreadMin * 60_000) / picked.length : 0;
+      // Intervalo sorteado entre gapMin e gapMax, contado do envio anterior
+      // (o tempo de baixar/converter a próxima já entra na conta).
       let consecutiveFails = 0;
+      let lastAt = this.now();
       for (let i = 0; i < picked.length; i++) {
-        if (i > 0) await this.wait(Math.round(avgGap * (0.5 + this.rng())));
         if (this.halted) return { ...report, status: "stopped" };
 
         // Carrega (o que vem de fora é baixado agora, só em memória). Falhou:
@@ -209,6 +209,12 @@ export class AutoPostScheduler {
           continue;
         }
 
+        // Espera o restante do intervalo (a carga acima já consumiu parte dele).
+        if (i > 0) {
+          const gapMs = (c.gapMinSec + this.rng() * (c.gapMaxSec - c.gapMinSec)) * 1000;
+          await this.wait(Math.round(gapMs - (this.now() - lastAt)));
+          if (this.halted) return { ...report, status: "stopped" };
+        }
         let ok = true;
         for (const chat of targets) {
           try {
@@ -219,6 +225,7 @@ export class AutoPostScheduler {
           }
         }
         payload = undefined; // libera os bytes baixados
+        lastAt = this.now();
         if (ok) {
           item.markPosted();
           report.sent++;

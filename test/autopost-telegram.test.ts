@@ -308,7 +308,7 @@ function rawSticker(seed: number, audio: boolean): Buffer {
 
 function instantScheduler(sources: CandidateSource[], publish: (chat: string, p: StickerPayload) => Promise<string>, perCycle: number) {
   return new AutoPostScheduler({
-    config: { intervalMin: 240, perCycle, spreadMin: 45, soundShare: 0.5, repeatDays: 30, quietStartHour: 0, quietEndHour: 0, tzOffsetMin: -180, runOnStartSec: 0 },
+    config: { intervalMin: 240, perCycle, gapMinSec: 30, gapMaxSec: 60, soundShare: 0.5, repeatDays: 30, quietStartHour: 0, quietEndHour: 0, tzOffsetMin: -180, runOnStartSec: 0 },
     sources,
     publisher: { publish },
     targets: () => [GROUP],
@@ -345,6 +345,52 @@ test("planCycle: vídeos saem na proporção natural, mas nunca acima do limite 
   assert.equal(planCycle(items.filter((x) => x.heavy), 30, 0.5, rng, 2).length, 2);
 });
 
+test("ciclo: intervalo de 30 a 60 s entre figurinhas, descontando o tempo de baixar/converter", async () => {
+  let now = 1_000_000;
+  const mk = (key: string, loadMs: number): Candidate => ({
+    key, sound: false, source: "t",
+    load: async () => { now += loadMs; return { type: "webp", data: Buffer.from(key), animated: false }; },
+    markPosted: () => {}, markFailed: () => {},
+  });
+  const src: CandidateSource = { name: "t", candidates: async () => [mk("a", 0), mk("b", 10_000), mk("c", 10_000), mk("d", 0)] };
+  const rolls = [0, 0, 1, 0.5, 0, 0.5];
+  let r = 0;
+  const waits: number[] = [];
+  const s = new AutoPostScheduler({
+    config: { intervalMin: 240, perCycle: 4, gapMinSec: 30, gapMaxSec: 60, soundShare: 0, repeatDays: 30, quietStartHour: 0, quietEndHour: 0, tzOffsetMin: -180, runOnStartSec: 0 },
+    sources: [src],
+    publisher: { publish: async () => "id" },
+    targets: () => [GROUP],
+    now: () => now,
+    rng: () => rolls[r++ % rolls.length]!,
+    setTimer: (fn, ms) => {
+      waits.push(ms);
+      now += ms;
+      queueMicrotask(fn);
+      return setTimeout(() => {}, 0);
+    },
+    clearTimer: () => {},
+  });
+  const sentAt: number[] = [];
+  const s2 = s as unknown as { d: { publisher: { publish: () => Promise<string> } } };
+  s2.d.publisher.publish = async () => (sentAt.push(now), "id");
+  const rep = await s.runCycle();
+  assert.equal(rep.sent, 4);
+  const gaps = sentAt.slice(1).map((t, i) => (t - sentAt[i]!) / 1000);
+  assert.ok(gaps.every((g) => g >= 30 && g <= 60), `intervalos entre envios: ${gaps.join(", ")} s`);
+  assert.ok(waits.some((w) => w < 30_000), "o tempo de conversão foi descontado da espera");
+});
+
+test("config: intervalo entre figurinhas padrão 30–60 s; mínimo maior que o máximo é recusado", async () => {
+  const d = await tempDir();
+  const c = loadAutoPostConfig(d, {});
+  assert.equal(c.gapMinSec, 30);
+  assert.equal(c.gapMaxSec, 60);
+  const c2 = loadAutoPostConfig(d, { AUTOPOST_GAP_MIN_S: "20", AUTOPOST_GAP_MAX_S: "40" });
+  assert.deepEqual([c2.gapMinSec, c2.gapMaxSec], [20, 40]);
+  assert.throws(() => loadAutoPostConfig(d, { AUTOPOST_GAP_MIN_S: "50", AUTOPOST_GAP_MAX_S: "40" }), /AUTOPOST_GAP_MAX_S/);
+});
+
 test("ciclo: limite de vídeos vale também para as substitutas", async () => {
   const mk = (key: string, heavy: boolean, fail = false): Candidate => ({
     key, sound: false, source: "t", heavy,
@@ -354,7 +400,7 @@ test("ciclo: limite de vídeos vale também para as substitutas", async () => {
   const src: CandidateSource = { name: "t", candidates: async () => [mk("v1", true, true), mk("v2", true), mk("v3", true), mk("s1", false), mk("s2", false), mk("s3", false)] };
   const sent: string[] = [];
   const s = new AutoPostScheduler({
-    config: { intervalMin: 240, perCycle: 4, spreadMin: 0, soundShare: 0, repeatDays: 30, quietStartHour: 0, quietEndHour: 0, tzOffsetMin: -180, runOnStartSec: 0, maxHeavyPerCycle: 1 },
+    config: { intervalMin: 240, perCycle: 4, gapMinSec: 30, gapMaxSec: 60, soundShare: 0, repeatDays: 30, quietStartHour: 0, quietEndHour: 0, tzOffsetMin: -180, runOnStartSec: 0, maxHeavyPerCycle: 1 },
     sources: [src],
     publisher: { publish: async (_c, p) => (sent.push(p.type === "webp" ? p.data.toString() : "ref"), "id") },
     targets: () => [GROUP],
