@@ -9,8 +9,8 @@ import { createStickerCollector, installStickerCaptureHook, rawStickersFrom, toS
 import { buildBaileysApp } from "../src/baileys/app.ts";
 import { loadConfig, type BaileysConfig } from "../src/config.ts";
 import { StickerLibrary } from "../src/autopost/StickerLibrary.ts";
-import { AutoPostScheduler, isQuietHour, nextSlot } from "../src/autopost/AutoPostScheduler.ts";
-import { loadAutoPostConfig } from "../src/autopost/config.ts";
+import { AutoPostScheduler, announceMessage, isQuietHour, nextSlot } from "../src/autopost/AutoPostScheduler.ts";
+import { DEFAULT_ANNOUNCE, loadAutoPostConfig } from "../src/autopost/config.ts";
 import type { StickerPayload, StickerRef } from "../src/autopost/types.ts";
 import { GroupLibrarySource } from "../src/autopost/sources/GroupLibrarySource.ts";
 import { silentLogger } from "../src/util/logger.ts";
@@ -204,12 +204,17 @@ test("nextSlot: ciclos alinhados à meia-noite local (Brasília) a cada 4 h", ()
   assert.equal(isQuietHour(at("2026-12-12T02:00:00Z"), 0, 0, tz), false);
 });
 
-function schedulerWith(lib: StickerLibrary, publish: (chat: string, s: StickerPayload) => Promise<string>, now = Date.parse("2026-12-12T15:00:00Z")) {
+function schedulerWith(
+  lib: StickerLibrary,
+  publish: (chat: string, s: StickerPayload) => Promise<string>,
+  now = Date.parse("2026-12-12T15:00:00Z"),
+  extra: { announce?: (chat: string, text: string) => Promise<string>; announceText?: string } = {},
+) {
   const waits: number[] = [];
   const sched = new AutoPostScheduler({
-    config: { intervalMin: 240, perCycle: 6, gapMinSec: 30, gapMaxSec: 60, soundShare: 0.5, repeatDays: 30, quietStartHour: 0, quietEndHour: 7, tzOffsetMin: -180, runOnStartSec: 0 },
+    config: { intervalMin: 240, perCycle: 6, gapMinSec: 30, gapMaxSec: 60, soundShare: 0.5, repeatDays: 30, quietStartHour: 0, quietEndHour: 7, tzOffsetMin: -180, runOnStartSec: 0, announceText: extra.announceText },
     sources: [new GroupLibrarySource(lib)],
-    publisher: { publish },
+    publisher: extra.announce ? { publish, announce: extra.announce } : { publish },
     targets: () => [GROUP],
     now: () => now,
     rng: () => 0.5,
@@ -263,6 +268,58 @@ test("ciclo: horário de silêncio, acervo vazio e falhas seguidas", async () =>
   }).sched.runCycle();
   assert.equal(r.status, "aborted");
   assert.equal(calls, 3);
+});
+
+test("aviso: sai uma vez antes da primeira figurinha de cada ciclo, com quantidade e minutos", async () => {
+  const lib = new StickerLibrary({ maxItems: 50, maxAgeDays: 60, now: () => Date.parse("2026-12-12T15:00:00Z") });
+  for (let i = 0; i < 10; i++) lib.add(ref(i, i % 2 === 0), GROUP);
+  const events: string[] = [];
+  const { sched, waits } = schedulerWith(lib, async () => (events.push("fig"), "ok"), undefined, {
+    announceText: DEFAULT_ANNOUNCE,
+    announce: async (chat, text) => (events.push(`aviso:${chat}:${text}`), "ok"),
+  });
+  const r = await sched.runCycle();
+  assert.equal(r.sent, 6);
+  assert.equal(events.length, 7);
+  assert.equal(events[0], `aviso:${GROUP}:🎉 Hora das figurinhas automáticas! Vou mandar 6 figurinhas nos próximos ~4 minutos.`);
+  assert.ok(events.slice(1).every((e) => e === "fig"), "o aviso é só o primeiro; depois só figurinhas");
+  assert.deepEqual(waits, [10_000, 45_000, 45_000, 45_000, 45_000, 45_000], "10 s entre o aviso e a 1ª figurinha");
+  assert.equal(announceMessage("{n}/{min}", 30, 30, 60), "30/22");
+});
+
+test("aviso: não sai no silêncio nem com acervo vazio; falha no aviso não para o ciclo; sem texto não avisa", async () => {
+  const quietNow = Date.parse("2026-12-12T06:00:00Z");
+  let avisos = 0;
+  const announce = async () => (avisos++, "ok");
+  const empty = new StickerLibrary({ maxItems: 50, maxAgeDays: 60 });
+  assert.equal((await schedulerWith(empty, async () => "ok", undefined, { announceText: "x", announce }).sched.runCycle()).status, "empty");
+  const lib = new StickerLibrary({ maxItems: 50, maxAgeDays: 60, now: () => quietNow });
+  for (let i = 0; i < 10; i++) lib.add(ref(i, false), GROUP);
+  assert.equal((await schedulerWith(lib, async () => "ok", quietNow, { announceText: "x", announce }).sched.runCycle()).status, "quiet");
+  assert.equal(avisos, 0);
+
+  const lib2 = new StickerLibrary({ maxItems: 50, maxAgeDays: 60, now: () => Date.parse("2026-12-12T15:00:00Z") });
+  for (let i = 0; i < 10; i++) lib2.add(ref(i, false), GROUP);
+  const r = await schedulerWith(lib2, async () => "ok", undefined, {
+    announceText: "x",
+    announce: async () => {
+      throw new Error("falhou");
+    },
+  }).sched.runCycle();
+  assert.equal(r.sent, 6);
+
+  const lib3 = new StickerLibrary({ maxItems: 50, maxAgeDays: 60, now: () => Date.parse("2026-12-12T15:00:00Z") });
+  for (let i = 0; i < 10; i++) lib3.add(ref(i, false), GROUP);
+  const s3 = schedulerWith(lib3, async () => "ok", undefined, { announce });
+  await s3.sched.runCycle();
+  assert.equal(avisos, 0);
+  assert.equal(s3.waits.length, 5);
+});
+
+test("config AUTOPOST_ANNOUNCE: padrão ligado, texto próprio, off desliga", () => {
+  assert.equal(loadAutoPostConfig("/d", {}).announceText, DEFAULT_ANNOUNCE);
+  assert.equal(loadAutoPostConfig("/d", { AUTOPOST_ANNOUNCE: "Lá vem {n}!\\nBora" }).announceText, "Lá vem {n}!\nBora");
+  assert.equal(loadAutoPostConfig("/d", { AUTOPOST_ANNOUNCE: "off" }).announceText, undefined);
 });
 
 // ---------------- reenvio pelo Baileys ----------------

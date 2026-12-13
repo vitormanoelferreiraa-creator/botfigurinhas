@@ -32,6 +32,11 @@ export interface AutoPostConfig {
   maxItems: number;
   /** Conversas de destino. Vazio = todos os grupos autorizados. */
   targets: string[];
+  /**
+   * Aviso enviado no grupo antes da primeira figurinha de cada ciclo.
+   * `{n}` vira a quantidade e `{min}` os minutos estimados. undefined = sem aviso.
+   */
+  announceText: string | undefined;
   /** Roda um ciclo N s depois de subir, ignorando o horário de silêncio (teste). 0 = não. */
   runOnStartSec: number;
   /** Arquivo das referências (não guarda figurinhas, só os dados das mensagens). */
@@ -50,6 +55,9 @@ export interface AutoPostConfig {
   /** Registro do que já saiu do Telegram (só ids e datas). */
   telegramPostedPath: string;
 }
+
+/** Aviso padrão antes de cada ciclo (AUTOPOST_ANNOUNCE muda; "off" desliga). */
+export const DEFAULT_ANNOUNCE = "🎉 Hora das figurinhas automáticas! Vou mandar {n} figurinhas nos próximos ~{min} minutos.";
 
 type Env = Record<string, string | undefined>;
 
@@ -102,6 +110,8 @@ export function loadAutoPostConfig(dataDir: string, env: Env = process.env): Aut
   const gapMinSec = num(env, "AUTOPOST_GAP_MIN_S", 30, 5, 3600);
   const gapMaxSec = num(env, "AUTOPOST_GAP_MAX_S", 60, 5, 3600);
   if (gapMaxSec < gapMinSec) throw new Error("AUTOPOST_GAP_MAX_S deve ser maior ou igual a AUTOPOST_GAP_MIN_S");
+  const announceRaw = env.AUTOPOST_ANNOUNCE?.trim();
+  const announceText = announceRaw === undefined || announceRaw === "" ? DEFAULT_ANNOUNCE : /^(off|0|não|nao)$/i.test(announceRaw) ? undefined : announceRaw.replace(/\\n/g, "\n");
   const targets = (env.AUTOPOST_TARGETS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   return {
     mode: rawMode,
@@ -118,6 +128,7 @@ export function loadAutoPostConfig(dataDir: string, env: Env = process.env): Aut
     maxItems: Math.round(num(env, "AUTOPOST_MAX_ITEMS", 1500, 10, 20_000)),
     targets,
     runOnStartSec: num(env, "AUTOPOST_RUN_ON_START_S", 0, 0, 24 * 3600),
+    announceText,
     libraryPath: join(dataDir, "autopost", "acervo.json"),
     telegramToken,
     telegramPacks: [...new Set(telegramPacks as string[])],
@@ -140,6 +151,7 @@ export function describeAutoPostConfig(c: AutoPostConfig): Record<string, unknow
     quietHours: c.quietStartHour === c.quietEndHour ? "off" : `${c.quietStartHour}-${c.quietEndHour}`,
     targets: c.targets.length || "grupos autorizados",
     runOnStartSec: c.runOnStartSec,
+    announce: !!c.announceText,
     // Só a presença do token, nunca o valor.
     telegram: { token: !!c.telegramToken, packs: c.telegramPacks, videoPerCycle: c.telegramVideoPerCycle },
   };

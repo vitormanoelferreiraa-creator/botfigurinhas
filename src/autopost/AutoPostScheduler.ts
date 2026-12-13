@@ -8,11 +8,15 @@ const DAY_MS = 24 * 3600_000;
 const MAX_CONSECUTIVE_FAILS = 3;
 /** Substitutas tentadas quando uma figurinha não carrega (ex.: download do Telegram falhou). */
 const MAX_LOAD_RETRIES = 2;
+/** Pausa entre o aviso e a primeira figurinha. */
+const ANNOUNCE_LEAD_MS = 10_000;
 
 type Timer = ReturnType<typeof setTimeout>;
 
 export interface SchedulerDeps {
   config: Pick<AutoPostConfig, "intervalMin" | "perCycle" | "gapMinSec" | "gapMaxSec" | "soundShare" | "repeatDays" | "quietStartHour" | "quietEndHour" | "tzOffsetMin" | "runOnStartSec"> & {
+    /** Aviso antes da primeira figurinha ({n} = quantidade, {min} = minutos). Ausente = sem aviso. */
+    announceText?: string | undefined;
     /** Máximo de figurinhas "pesadas" (vídeo convertido) por ciclo. Padrão: sem limite. */
     maxHeavyPerCycle?: number;
   };
@@ -43,6 +47,13 @@ export function nextSlot(nowMs: number, intervalMin: number, tzOffsetMin: number
   let next = dayStart + (Math.floor((local - dayStart) / interval) + 1) * interval;
   if (next > dayStart + DAY_MS) next = dayStart + DAY_MS;
   return next - tzOffsetMin * 60_000;
+}
+
+/** Texto do aviso: troca {n} pela quantidade e {min} pelos minutos estimados do ciclo. */
+export function announceMessage(template: string, count: number, gapMinSec: number, gapMaxSec: number): string {
+  const sec = ANNOUNCE_LEAD_MS / 1000 + Math.max(0, count - 1) * ((gapMinSec + gapMaxSec) / 2);
+  const min = Math.max(1, Math.round(sec / 60));
+  return template.replace(/\{n\}/g, String(count)).replace(/\{min\}/g, String(min));
 }
 
 /** A hora local está no horário de silêncio [início, fim)? Aceita faixa que passa da meia-noite. */
@@ -183,6 +194,22 @@ export class AutoPostScheduler {
       // (o tempo de baixar/converter a próxima já entra na conta).
       let consecutiveFails = 0;
       let lastAt = this.now();
+      // Aviso no grupo antes da primeira figurinha. Falhar não interrompe o ciclo.
+      let leadMs = 0;
+      const announce = this.d.publisher.announce?.bind(this.d.publisher);
+      if (c.announceText && announce) {
+        const text = announceMessage(c.announceText, picked.length, c.gapMinSec, c.gapMaxSec);
+        for (const chat of targets) {
+          try {
+            await announce(chat, text);
+          } catch (e) {
+            this.log.warn("figurinhas automáticas: aviso não enviado", errorFields(e));
+          }
+        }
+        lastAt = this.now();
+        leadMs = ANNOUNCE_LEAD_MS;
+        if (this.halted) return { ...report, status: "stopped" };
+      }
       for (let i = 0; i < picked.length; i++) {
         if (this.halted) return { ...report, status: "stopped" };
 
@@ -210,8 +237,8 @@ export class AutoPostScheduler {
         }
 
         // Espera o restante do intervalo (a carga acima já consumiu parte dele).
-        if (i > 0) {
-          const gapMs = (c.gapMinSec + this.rng() * (c.gapMaxSec - c.gapMinSec)) * 1000;
+        if (i > 0 || leadMs > 0) {
+          const gapMs = i > 0 ? (c.gapMinSec + this.rng() * (c.gapMaxSec - c.gapMinSec)) * 1000 : leadMs;
           await this.wait(Math.round(gapMs - (this.now() - lastAt)));
           if (this.halted) return { ...report, status: "stopped" };
         }

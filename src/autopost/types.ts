@@ -38,6 +38,8 @@ export interface StickerSink {
 /** Envia uma figurinha já pronta para uma conversa. Devolve o id da mensagem. */
 export interface StickerPublisher {
   publish(chatId: string, sticker: StickerPayload): Promise<string>;
+  /** Mensagem de texto (aviso antes de cada ciclo). Opcional. */
+  announce?(chatId: string, text: string): Promise<string>;
 }
 
 /** O que o canal envia: referência já no servidor (reenvio) ou WebP em memória (upload). */

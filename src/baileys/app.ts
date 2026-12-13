@@ -156,6 +156,7 @@ export function buildBaileysApp(
         publisher: {
           publish: (chatId, sticker) =>
             sticker.type === "ref" ? chat.repostSticker(chatId, sticker.ref.raw) : chat.sendStickerData(chatId, sticker.data, { animated: sticker.animated }),
+          announce: (chatId, text) => chat.sendText(chatId, text),
         },
         defaultTargets: () => [...bcfg.groupJids],
         logger,
